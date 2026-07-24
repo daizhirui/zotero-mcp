@@ -1385,15 +1385,15 @@ def _add_by_arxiv(arxiv_id, collections, tags, write_zot, ctx, attach_mode="auto
                     with open(filepath, "wb") as f:
                         for chunk in pdf_resp.iter_content(chunk_size=8192):
                             f.write(chunk)
-                    attach_result = write_zot.attachment_both(
-                        [(filename, filepath)],
-                        parentid=item_key,
-                    )
                     # Must run inside the with-block — temp file disappears on exit.
-                    webdav_suffix = _helpers._maybe_upload_to_webdav(
-                        attach_result, filepath, ctx
+                    ok, webdav_suffix, err = _helpers._attach_stored_file(
+                        write_zot, item_key, filepath, ctx
                     )
-                pdf_status = "PDF attached" + webdav_suffix
+                if ok:
+                    pdf_status = "PDF attached" + webdav_suffix
+                else:
+                    ctx.info(f"arXiv PDF attachment failed (non-fatal): {err}")
+                    pdf_status = f"no PDF attached ({err})"
             except Exception as e:
                 ctx.info(f"arXiv PDF attachment failed (non-fatal): {e}")
                 pdf_status = f"no PDF attached ({e})"
@@ -2647,14 +2647,13 @@ def add_from_file(
                         "zotero_update_search_database._"
                     )
 
-            attach_result = write_zot.attachment_both(
-                [(display_name, file_path)],
-                parentid=parent_key,
+            ok, webdav_note, err = _helpers._attach_stored_file(
+                write_zot, parent_key, file_path, ctx
             )
-            attach_info = (
-                f"File attached: {display_name}"
-                + _helpers._maybe_upload_to_webdav(attach_result, file_path, ctx)
-            )
+            if ok:
+                attach_info = f"File attached: {display_name}" + webdav_note
+            else:
+                attach_info = f"Item created but file attachment failed: {err}"
         except Exception as e:
             attach_info = f"Item created but file attachment failed: {e}"
 
@@ -2669,6 +2668,484 @@ def add_from_file(
     except Exception as e:
         ctx.error(f"Error adding from file: {e}")
         return f"Error adding from file: {e}"
+
+
+_CHILD_ALLOWED_EXTS = {".pdf", ".epub", ".djvu", ".doc", ".docx", ".odt", ".rtf"}
+
+
+def _load_child_attachment_index(read_zot, item_key):
+    """Validate the parent item and index its existing attachment children.
+
+    Returns ``(error, parent_title, existing_filenames, existing_urls)``.
+    ``error`` is a user-facing message when the parent is missing or cannot
+    hold children (the other fields are then meaningless), else ``None``.
+    """
+    try:
+        parent = read_zot.item(item_key)
+    except Exception:
+        return f"Error: No item found with key: {item_key}", "", set(), set()
+    parent_data = parent.get("data", {})
+    parent_type = parent_data.get("itemType", "")
+    if parent_type in ("attachment", "note", "annotation"):
+        return (
+            f"Error: Item {item_key} is of type '{parent_type}' — only "
+            "regular items can have child attachments. Pass the parent "
+            "item's key instead.",
+            "", set(), set(),
+        )
+    parent_title = parent_data.get("title", "Untitled Item")
+
+    try:
+        existing = read_zot.children(item_key)
+    except Exception:
+        existing = []
+    existing_filenames = {
+        (c.get("data", {}) or {}).get("filename")
+        for c in existing
+    } - {None, ""}
+    existing_urls = {
+        (c.get("data", {}) or {}).get("url")
+        for c in existing
+        if (c.get("data", {}) or {}).get("itemType") == "attachment"
+    } - {None, ""}
+    return None, parent_title, existing_filenames, existing_urls
+
+
+def _format_add_children_report(
+    parent_title, item_key, attached, skipped, failed
+) -> str:
+    """Render the Attached/Skipped/Failed summary shared by the
+    zotero_add_item_children* tools."""
+    output = [f"# Add Children to: {parent_title} (Key: {item_key})", ""]
+    if attached:
+        output.append(f"**Attached ({len(attached)}):**")
+        output.extend(f"- {a}" for a in attached)
+        output.append("")
+    if skipped:
+        output.append(f"**Skipped ({len(skipped)}):**")
+        output.extend(f"- {s}" for s in skipped)
+        output.append("")
+    if failed:
+        output.append(f"**Failed ({len(failed)}):**")
+        output.extend(f"- {f}" for f in failed)
+        output.append("")
+    if attached:
+        output.append(
+            "_Note: To include new content in semantic search, run "
+            "zotero_update_search_database._"
+        )
+    return "\n".join(output).rstrip()
+
+
+@mcp.tool(
+    name="zotero_add_item_children",
+    description=(
+        "Attach child attachments to an EXISTING Zotero item by key: "
+        "local files (stored attachments) and/or URLs (linked-URL "
+        "attachments). This is the write counterpart of "
+        "zotero_get_item_children. "
+        "Use this when the parent item already exists — e.g. 'attach this "
+        "PDF to item RTKZQI8E'. To import a file as a NEW item use "
+        "zotero_add_from_file; to add a child note use zotero_create_note. "
+        "item_key: the parent item's 8-character key (must be a regular "
+        "item — attachments and notes cannot have children). "
+        "file_paths: list of ABSOLUTE paths to local files "
+        "(.pdf/.epub/.djvu/.doc/.docx/.odt/.rtf) uploaded as stored "
+        "attachments. "
+        "link_urls: list of http(s) URLs saved as linked-URL attachments "
+        "(bookmarks, nothing downloaded — to download and store the file, "
+        "use zotero_add_item_children_by_url instead). "
+        "At least one of file_paths/link_urls is required. Idempotent: a "
+        "file whose filename already exists among the item's children, or "
+        "a URL already linked, is skipped instead of duplicated. "
+        "Requires a writable library (fails in local-only mode). "
+        "Example: zotero_add_item_children(item_key='RTKZQI8E', "
+        "file_paths=['/Users/me/supplement.pdf'], "
+        "link_urls=['https://example.org/dataset'])."
+    )
+)
+@with_zotero_api_lock
+def add_item_children(
+    item_key: str,
+    file_paths: list[str] | str | None = None,
+    link_urls: list[str] | str | None = None,
+    *,
+    ctx: Context
+) -> str:
+    try:
+        read_zot, write_zot = _helpers._get_write_client(ctx)
+    except ValueError as e:
+        return str(e)
+
+    try:
+        try:
+            paths = _helpers._normalize_str_list_input(file_paths, "file_paths")
+            urls = _helpers._normalize_str_list_input(link_urls, "link_urls")
+        except ValueError as e:
+            return f"Error: {e}"
+        if not paths and not urls:
+            return "Error: Provide at least one of file_paths or link_urls."
+
+        error, parent_title, existing_filenames, existing_urls = (
+            _load_child_attachment_index(read_zot, item_key)
+        )
+        if error:
+            return error
+
+        allowed_exts = _CHILD_ALLOWED_EXTS
+        attached, skipped, failed = [], [], []
+
+        for path in paths:
+            # Path validation — check symlink BEFORE resolving
+            if os.path.islink(path):
+                failed.append(f"{path}: symlinks are not allowed")
+                continue
+            if not os.path.isabs(path):
+                failed.append(f"{path}: must be an absolute path")
+                continue
+            path = os.path.realpath(path)
+            if not os.path.isfile(path):
+                failed.append(f"{path}: file not found")
+                continue
+            ext = os.path.splitext(path)[1].lower()
+            if ext not in allowed_exts:
+                failed.append(
+                    f"{path}: unsupported file type '{ext}' "
+                    f"(allowed: {', '.join(sorted(allowed_exts))})"
+                )
+                continue
+
+            display_name = os.path.basename(path)
+            if display_name in existing_filenames:
+                skipped.append(f"{display_name} (already attached)")
+                continue
+
+            ctx.info(f"Attaching {display_name} to {item_key}")
+            ok, webdav_note, err = _helpers._attach_stored_file(
+                write_zot, item_key, path, ctx
+            )
+            if ok:
+                attached.append(f"{display_name}{webdav_note}")
+                existing_filenames.add(display_name)
+            else:
+                failed.append(f"{display_name}: upload failed — {err}")
+
+        for url in urls:
+            if not url.lower().startswith(("http://", "https://")):
+                failed.append(f"{url}: only http(s) URLs are supported")
+                continue
+            if url in existing_urls:
+                skipped.append(f"{url} (already linked)")
+                continue
+            try:
+                ctx.info(f"Creating linked-URL attachment for {url}")
+                template = write_zot.item_template("attachment", "linked_url")
+                template["url"] = url
+                template["title"] = url
+                template["parentItem"] = item_key
+                result = write_zot.create_items([template])
+                if isinstance(result, dict) and result.get("success"):
+                    attached.append(f"{url} (linked URL)")
+                    existing_urls.add(url)
+                else:
+                    failed.append(f"{url}: create failed — {result}")
+            except Exception as e:
+                failed.append(f"{url}: create failed — {e}")
+
+        return _format_add_children_report(
+            parent_title, item_key, attached, skipped, failed
+        )
+
+    except Exception as e:
+        ctx.error(f"Error adding item children: {e}")
+        return f"Error adding item children: {e}"
+
+
+_CONTENT_TYPE_EXT_MAP = {
+    "application/pdf": ".pdf",
+    "application/epub+zip": ".epub",
+    "application/msword": ".doc",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+    "application/vnd.oasis.opendocument.text": ".odt",
+    "application/rtf": ".rtf",
+    "text/rtf": ".rtf",
+    "image/vnd.djvu": ".djvu",
+    "image/x-djvu": ".djvu",
+}
+
+
+def _derive_download_filename(url, resp, filename_override=None):
+    """Pick a safe filename for a downloaded attachment.
+
+    Precedence: caller override → Content-Disposition → URL path basename.
+    The extension is validated against ``_CHILD_ALLOWED_EXTS``; when the
+    name has none (or an unknown one), it is inferred from the response's
+    Content-Type. Returns ``(filename, error)`` — exactly one is non-None.
+    """
+    from urllib.parse import unquote, urlparse
+
+    name = (filename_override or "").strip()
+    if not name:
+        disposition = resp.headers.get("Content-Disposition", "")
+        m = re.search(r"filename\*=(?:UTF-8''|utf-8'')([^;]+)", disposition)
+        if m:
+            name = unquote(m.group(1).strip().strip('"'))
+        else:
+            m = re.search(r'filename="?([^";]+)"?', disposition)
+            if m:
+                name = m.group(1).strip()
+    if not name:
+        name = unquote(os.path.basename(urlparse(url).path))
+
+    # Sanitize: basename only, drop control characters.
+    name = os.path.basename(name.replace("\\", "/"))
+    name = re.sub(r"[\x00-\x1f\x7f]", "", name).strip().strip(".")
+
+    content_type = (resp.headers.get("Content-Type", "") or "").split(";")[0].strip()
+    inferred_ext = _CONTENT_TYPE_EXT_MAP.get(content_type.lower())
+
+    ext = os.path.splitext(name)[1].lower()
+    if ext not in _CHILD_ALLOWED_EXTS:
+        if inferred_ext:
+            name = (name or "attachment") + inferred_ext
+        elif ext:
+            return None, (
+                f"unsupported file type '{ext}' "
+                f"(allowed: {', '.join(sorted(_CHILD_ALLOWED_EXTS))})"
+            )
+        else:
+            return None, (
+                f"cannot determine file type (Content-Type: "
+                f"{content_type or 'unknown'}, no filename extension) — "
+                "pass filenames=['name.pdf'] to set it explicitly"
+            )
+    return name, None
+
+
+_RATE_LIMIT_STATUSES = {429, 503}
+# Default spacing between consecutive downloads. arXiv asks callers to keep
+# below ~1 request / 3s; 1s is a polite floor for a handful of URLs while a
+# caller batching many arXiv links should raise rate_limit_seconds to 3+.
+_DEFAULT_URL_RATE_LIMIT_SECONDS = 1.0
+_MAX_RATE_LIMIT_RETRIES = 3
+_RATE_LIMIT_WAIT_CAP_SECONDS = 60.0
+
+
+def _parse_retry_after(value, default: float) -> float:
+    """Parse a ``Retry-After`` header (delta-seconds form) into a float.
+
+    Only the integer delta-seconds form is honored; an HTTP-date value (or a
+    missing/garbage header) falls back to *default*. Never returns a negative.
+    """
+    if not value:
+        return default
+    try:
+        return max(0.0, float(int(str(value).strip())))
+    except (ValueError, TypeError):
+        return default
+
+
+def _guarded_get_with_backoff(
+    url,
+    ctx,
+    *,
+    max_retries: int = _MAX_RATE_LIMIT_RETRIES,
+    base_wait: float = 3.0,
+    cap: float = _RATE_LIMIT_WAIT_CAP_SECONDS,
+):
+    """``_guarded_pdf_get`` plus polite retry on rate-limit responses.
+
+    On HTTP 429/503 it waits — honoring the server's ``Retry-After`` header
+    when present, otherwise exponential backoff (``base_wait * 2**attempt``,
+    capped at *cap*) — and retries up to *max_retries* times. Returns the
+    final ``requests`` response (whatever its status; the caller still calls
+    ``raise_for_status()``), or ``None`` when the SSRF guard / redirect logic
+    rejected the URL.
+    """
+    attempt = 0
+    while True:
+        resp = _helpers._guarded_pdf_get(url, ctx)
+        if resp is None:
+            return None
+        if resp.status_code in _RATE_LIMIT_STATUSES and attempt < max_retries:
+            wait = min(
+                _parse_retry_after(
+                    resp.headers.get("Retry-After"), base_wait * (2 ** attempt)
+                ),
+                cap,
+            )
+            try:
+                resp.close()
+            except Exception:
+                pass
+            ctx.info(
+                f"{url}: HTTP {resp.status_code} (rate limited); retrying in "
+                f"{wait:.0f}s ({attempt + 1}/{max_retries})..."
+            )
+            _time.sleep(wait)
+            attempt += 1
+            continue
+        return resp
+
+
+@mcp.tool(
+    name="zotero_add_item_children_by_url",
+    description=(
+        "Download files from URLs and attach them as STORED attachment "
+        "children of an EXISTING Zotero item (bytes are uploaded to Zotero "
+        "storage). Contrast with zotero_add_item_children's link_urls, "
+        "which only bookmarks a URL without downloading. To import a URL "
+        "as a NEW item use zotero_add_by_url. "
+        "item_key: the parent item's 8-character key (must be a regular "
+        "item — attachments and notes cannot have children). "
+        "urls: list of http(s) URLs pointing at downloadable files "
+        "(.pdf/.epub/.djvu/.doc/.docx/.odt/.rtf). The filename comes from "
+        "the Content-Disposition header or the URL path; the type is "
+        "inferred from the Content-Type header when the name has no "
+        "extension. "
+        "filenames: optional parallel list overriding the stored filename "
+        "per URL (use '' to keep the derived name). "
+        "rate_limit_seconds: minimum spacing between consecutive downloads "
+        "(default 1.0) so batching many URLs doesn't trip host rate limits — "
+        "raise to 3+ for many arXiv links; 0 disables pacing. Rate-limit "
+        "responses (HTTP 429/503) are additionally retried with Retry-After "
+        "backoff regardless of this value. "
+        "Idempotent: a URL whose (derived or overridden) filename already "
+        "exists among the item's children is skipped, not re-downloaded "
+        "(skips are free — they don't consume the rate budget). "
+        "Downloads are SSRF-guarded: only hosts resolving to public IPs, "
+        "redirects re-validated per hop. "
+        "Requires a writable library (fails in local-only mode). "
+        "Example: zotero_add_item_children_by_url(item_key='RTKZQI8E', "
+        "urls=['https://arxiv.org/pdf/2401.00001'], "
+        "filenames=['paper-v2.pdf'])."
+    )
+)
+@with_zotero_api_lock
+def add_item_children_by_url(
+    item_key: str,
+    urls: list[str] | str,
+    filenames: list[str] | str | None = None,
+    rate_limit_seconds: float = _DEFAULT_URL_RATE_LIMIT_SECONDS,
+    *,
+    ctx: Context
+) -> str:
+    try:
+        read_zot, write_zot = _helpers._get_write_client(ctx)
+    except ValueError as e:
+        return str(e)
+
+    try:
+        try:
+            url_list = _helpers._normalize_str_list_input(urls, "urls")
+            name_list = _helpers._normalize_str_list_input(filenames, "filenames")
+        except ValueError as e:
+            return f"Error: {e}"
+        if not url_list:
+            return "Error: Provide at least one URL in urls."
+        if name_list and len(name_list) != len(url_list):
+            return (
+                f"Error: filenames has {len(name_list)} entries but urls "
+                f"has {len(url_list)} — they must be parallel lists."
+            )
+
+        try:
+            rate_limit_seconds = max(0.0, float(rate_limit_seconds))
+        except (TypeError, ValueError):
+            return "Error: rate_limit_seconds must be a number ≥ 0."
+
+        error, parent_title, existing_filenames, _existing_urls = (
+            _load_child_attachment_index(read_zot, item_key)
+        )
+        if error:
+            return error
+
+        attached, skipped, failed = [], [], []
+        last_fetch_ts = None  # monotonic timestamp of the previous download
+
+        for i, url in enumerate(url_list):
+            override = name_list[i] if name_list else None
+            if not url.lower().startswith(("http://", "https://")):
+                failed.append(f"{url}: only http(s) URLs are supported")
+                continue
+
+            # Idempotency pre-check when the caller fixed the filename —
+            # avoids the download entirely (and doesn't consume rate budget).
+            if override and os.path.basename(override) in existing_filenames:
+                skipped.append(
+                    f"{os.path.basename(override)} (already attached)"
+                )
+                continue
+
+            # Pace consecutive downloads so batching many URLs doesn't trip
+            # host rate limits. Only real fetches count — skips above are free.
+            if last_fetch_ts is not None and rate_limit_seconds > 0:
+                elapsed = _time.monotonic() - last_fetch_ts
+                remaining = rate_limit_seconds - elapsed
+                if remaining > 0:
+                    _time.sleep(remaining)
+            last_fetch_ts = _time.monotonic()
+
+            try:
+                ctx.info(f"Downloading {url}")
+                resp = _guarded_get_with_backoff(url, ctx)
+                if resp is None:
+                    failed.append(
+                        f"{url}: download blocked (SSRF guard) or too many "
+                        "redirects"
+                    )
+                    continue
+                try:
+                    resp.raise_for_status()
+
+                    display_name, name_err = _derive_download_filename(
+                        url, resp, override
+                    )
+                    if name_err:
+                        failed.append(f"{url}: {name_err}")
+                        continue
+                    if display_name in existing_filenames:
+                        skipped.append(f"{display_name} (already attached)")
+                        continue
+
+                    with tempfile.TemporaryDirectory() as tmpdir:
+                        filepath = os.path.join(tmpdir, display_name)
+                        with open(filepath, "wb") as f:
+                            for chunk in resp.iter_content(chunk_size=8192):
+                                f.write(chunk)
+
+                        if os.path.getsize(filepath) < 1000:
+                            failed.append(
+                                f"{url}: downloaded file too small "
+                                "(likely an error page, not the file)"
+                            )
+                            continue
+
+                        # Must run inside the with-block — temp file
+                        # disappears on exit.
+                        ok, webdav_note, err = _helpers._attach_stored_file(
+                            write_zot, item_key, filepath, ctx
+                        )
+                    if not ok:
+                        failed.append(f"{url}: upload failed — {err}")
+                        continue
+                    attached.append(f"{display_name} ← {url}{webdav_note}")
+                    existing_filenames.add(display_name)
+                finally:
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+            except Exception as e:
+                failed.append(f"{url}: download/attach failed — {e}")
+
+        return _format_add_children_report(
+            parent_title, item_key, attached, skipped, failed
+        )
+
+    except Exception as e:
+        ctx.error(f"Error adding item children by URL: {e}")
+        return f"Error adding item children by URL: {e}"
 
 
 def _build_relation_uri(library_type: str, library_id: str, item_key: str) -> str:

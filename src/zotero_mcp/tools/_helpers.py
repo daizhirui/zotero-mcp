@@ -805,12 +805,14 @@ def _download_and_attach_pdf(write_zot, item_key, pdf_url, doi, ctx):
                 ctx.info("Downloaded file too small, likely not a real PDF")
                 return None
 
-            attach_result = write_zot.attachment_both(
-                [(filename, filepath)],
-                parentid=item_key,
-            )
             # Must run inside the with-block — temp file disappears on exit.
-            return _maybe_upload_to_webdav(attach_result, filepath, ctx)
+            ok, webdav_suffix, err = _attach_stored_file(
+                write_zot, item_key, filepath, ctx
+            )
+            if not ok:
+                ctx.info(f"PDF attach failed: {err}")
+                return None
+            return webdav_suffix
     except Exception as e:
         ctx.info(f"PDF download/attach failed: {e}")
         return None
@@ -863,6 +865,47 @@ def _maybe_upload_to_webdav(attach_result, file_path, ctx):
             f" (WARNING: WebDAV upload failed — {e}; "
             f"attachment {attachment_key} exists but has no file bytes on WebDAV)"
         )
+
+
+def _attach_stored_file(write_zot, item_key, file_path, ctx):
+    """Create a stored (imported_file) attachment child from a local file.
+
+    Works around a pyzotero/Zotero-API incompatibility: pyzotero's
+    ``attachment_both`` copies the given file *path* verbatim into the
+    attachment's ``filename`` field, but current Zotero servers reject any
+    stored-file filename containing a directory separator ("Stored-file
+    filename '...' cannot contain a directory path"), so the attachment item
+    is never created. We pass the bare basename and temporarily ``chdir``
+    into the file's directory so pyzotero still locates the bytes while
+    registering a clean filename.
+
+    Every write tool serialises on ``with_zotero_api_lock``, so the
+    process-wide ``chdir`` is safe against concurrent attachment calls.
+
+    Returns ``(ok, webdav_suffix, error)``:
+    - ``ok`` — True when the attachment item was created (whether the file
+      bytes were freshly uploaded or already present on the server by md5).
+    - ``webdav_suffix`` — WebDAV status string to append to user output
+      (``""`` when WebDAV isn't configured).
+    - ``error`` — user-facing message when ``ok`` is False, else None.
+    """
+    directory, name = os.path.split(os.path.abspath(file_path))
+    old_cwd = os.getcwd()
+    try:
+        os.chdir(directory or ".")
+        try:
+            result = write_zot.attachment_both([(name, name)], parentid=item_key)
+        finally:
+            os.chdir(old_cwd)
+    except Exception as e:
+        return False, "", str(e)
+
+    if isinstance(result, dict) and result.get("failure"):
+        entry = result["failure"][0]
+        msg = entry.get("message") if isinstance(entry, dict) else None
+        return False, "", msg or f"attachment registration failed: {entry}"
+
+    return True, _maybe_upload_to_webdav(result, file_path, ctx), None
 
 
 def _attach_pdf_linked_url(write_zot, pdf_url, parent_key, ctx):

@@ -618,6 +618,7 @@ def get_collection_items(
         "the parent item key. "
         "If you need children for several items at once, use "
         "zotero_get_items_children (one batched API call instead of N). "
+        "To ADD child attachments to an item, use zotero_add_item_children. "
         "item_key: the parent item's 8-character key. "
         "Returns parent-child structure as markdown: each attachment with "
         "its content type and filename, each note with its title. "

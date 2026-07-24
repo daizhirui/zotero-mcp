@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **New tool `zotero_add_item_children`** — attach child attachments to an existing item by key: local files (`.pdf`/`.epub`/`.djvu`/`.doc`/`.docx`/`.odt`/`.rtf` uploaded as stored attachments, with WebDAV support) and/or http(s) URLs (saved as linked-URL attachments). The write counterpart of `zotero_get_item_children`, filling the gap where `zotero_add_from_file` always creates a new top-level item. Idempotent: files whose filename already exists among the item's children and URLs already linked are skipped instead of duplicated.
+- **New tool `zotero_add_item_children_by_url`** — download files from http(s) URLs and attach them as stored attachment children of an existing item (bytes uploaded to Zotero storage, WebDAV supported), complementing `zotero_add_item_children`'s linked-URL bookmark mode. Filenames derive from Content-Disposition, the URL path, or a per-URL `filenames` override, with the type inferred from Content-Type when needed; downloads go through the same SSRF guard as the open-access PDF path (public-IP hosts only, redirects re-validated per hop), and URLs whose filename already exists among the item's children are skipped, not re-downloaded. Downloads are rate-limited: a configurable `rate_limit_seconds` (default 1.0) paces consecutive fetches so batching many URLs doesn't trip host rate limits (skips don't consume the budget), and HTTP 429/503 responses are retried with `Retry-After`-aware exponential backoff.
+
 ## [0.6.2] - 2026-07-13
 
 ### Added

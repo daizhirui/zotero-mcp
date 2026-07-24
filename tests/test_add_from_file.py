@@ -92,6 +92,10 @@ def _patch_path_valid(monkeypatch):
     monkeypatch.setattr("os.path.isfile", lambda p: True)
     monkeypatch.setattr("os.path.islink", lambda p: False)
     monkeypatch.setattr("os.path.isabs", lambda p: p.startswith("/"))
+    # _attach_stored_file chdirs into the file's directory (a fake path here)
+    # to work around pyzotero storing a full-path filename; neutralize it.
+    monkeypatch.setattr("os.chdir", lambda p: None)
+    monkeypatch.setattr("os.getcwd", lambda: "/")
 
 
 def _patch_hybrid_mode(monkeypatch, fake_write_zot):
@@ -142,7 +146,10 @@ class TestHappyPathNoDoi:
         # Should have called attachment_both
         assert len(fake_zot.attachments) == 1
         att = fake_zot.attachments[0]
-        assert att["files"][0] == ("paper.pdf", "/Users/test/Documents/paper.pdf")
+        # _attach_stored_file passes the bare basename (as both title and
+        # filename) after chdir'ing into the file's directory, so the Zotero
+        # server receives a directory-free stored filename.
+        assert att["files"][0] == ("paper.pdf", "paper.pdf")
         assert att["parentid"] is not None
 
     def test_uses_filename_as_title_when_none(self, monkeypatch, dummy_ctx):
@@ -682,7 +689,7 @@ class TestTagsAndCollections:
 
 class TestAttachmentBoth:
     def test_calls_attachment_both_not_simple(self, monkeypatch, dummy_ctx):
-        """Verify attachment_both is called with correct (basename, full_path) tuple."""
+        """Verify attachment_both is called with a directory-free filename."""
         fake_zot = FakeZoteroForFile()
         _patch_path_valid(monkeypatch)
         _patch_hybrid_mode(monkeypatch, fake_zot)
@@ -704,9 +711,12 @@ class TestAttachmentBoth:
         files_arg = att_call["files"]
         # attachment_both expects [(basename, full_path)]
         assert len(files_arg) == 1
-        basename, full_path = files_arg[0]
-        assert basename == "my_paper.pdf"
-        assert full_path == "/Users/test/Documents/my_paper.pdf"
+        title, filename = files_arg[0]
+        # Both entries are the bare basename — the full path is never sent as
+        # the stored filename (the Zotero server rejects directory paths).
+        assert title == "my_paper.pdf"
+        assert filename == "my_paper.pdf"
+        assert "/" not in filename
 
     def test_attachment_both_receives_parent_item_key(self, monkeypatch, dummy_ctx):
         """The parentid kwarg should be the key of the newly created item."""
