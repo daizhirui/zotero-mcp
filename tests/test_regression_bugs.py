@@ -76,6 +76,7 @@ class TestMergeTrashMethod:
                 self.update_calls = []
                 self.client = _FakeHttpClient()
                 self.endpoint = "https://api.zotero.org"
+                self.default_headers = lambda: {"Authorization": "Bearer test-key"}
                 self.library_type = "users"
                 self.library_id = "12345"
 

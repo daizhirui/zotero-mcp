@@ -1185,7 +1185,10 @@ def delete_note(
         )
         resp = zot.client.patch(
             url=url,
-            headers={"If-Unmodified-Since-Version": str(item["version"])},
+            headers={
+                **zot.default_headers(),
+                "If-Unmodified-Since-Version": str(item["version"]),
+            },
             content=json.dumps({"deleted": 1}),
         )
         if resp.status_code in (200, 204):
@@ -1958,7 +1961,10 @@ def delete_annotation(
         )
         resp = zot.client.patch(
             url=url,
-            headers={"If-Unmodified-Since-Version": str(item["version"])},
+            headers={
+                **zot.default_headers(),
+                "If-Unmodified-Since-Version": str(item["version"]),
+            },
             content=json.dumps({"deleted": 1}),
         )
         if resp.status_code in (200, 204):

@@ -48,6 +48,7 @@ class FakeZoteroForDuplicates(FakeZotero):
         # Attributes needed for direct PATCH (trash operation)
         self.client = _FakeHttpClient()
         self.endpoint = "https://api.zotero.org"
+        self.default_headers = lambda: {"Authorization": "Bearer test-key"}
         self.library_type = "users"
         self.library_id = "12345"
 

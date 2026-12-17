@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import httpx
+import httpx2
 from dotenv import load_dotenv
 from markitdown import MarkItDown
 from pyzotero import zotero
@@ -113,17 +113,17 @@ def get_active_library() -> dict[str, str]:
     return dict(_active_library_override)
 
 
-def _make_local_http_client() -> httpx.Client:
-    """Return an httpx.Client pinned to HTTP/1.1 for the local Zotero server.
+def _make_local_http_client() -> httpx2.Client:
+    """Return an httpx2.Client pinned to HTTP/1.1 for the local Zotero server.
 
-    Zotero 8's local server (port 23119) only speaks HTTP/1.0. httpx defaults
+    Zotero 8's local server (port 23119) only speaks HTTP/1.0. httpx2 defaults
     to attempting HTTP/2 negotiation, which the local server rejects with 502
     Bad Gateway — every tool call fails even though the MCP starts cleanly
     (#160). Forcing http1=True / http2=False on the transport keeps requests
     on HTTP/1.1 and the local API answers normally.
     """
-    return httpx.Client(
-        transport=httpx.HTTPTransport(http1=True, http2=False),
+    return httpx2.Client(
+        transport=httpx2.HTTPTransport(http1=True, http2=False),
         follow_redirects=True,
     )
 
@@ -201,7 +201,7 @@ def get_local_zotero_client() -> zotero.Zotero | None:
     try:
         # Create a local client - library_id 0 is the default for local.
         # HTTP/1.1-only transport for compatibility with Zotero 8's local
-        # server (#160) — httpx default HTTP/2 negotiation returns 502.
+        # server (#160) — httpx2 default HTTP/2 negotiation returns 502.
         client = zotero.Zotero(
             library_id="0",
             library_type="user",

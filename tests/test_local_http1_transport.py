@@ -1,24 +1,24 @@
 """Regression test for #160: force HTTP/1.1 for Zotero local API.
 
-Zotero 8's local server (port 23119) only speaks HTTP/1.0. httpx defaults
+Zotero 8's local server (port 23119) only speaks HTTP/1.0. httpx2 defaults
 to attempting HTTP/2 negotiation, which the local server rejects with
 **502 Bad Gateway** — every tool call fails even though the MCP starts
 cleanly. The fix pins the local pyzotero client's transport to HTTP/1.1.
 """
 
-import httpx
+import httpx2
 from pyzotero import zotero
 
 from zotero_mcp import client as zclient
 
 
 def test_make_local_http_client_pins_http1():
-    """The helper must return an httpx.Client whose transport is HTTP/1.1 only."""
+    """The helper must return an httpx2.Client whose transport is HTTP/1.1 only."""
     c = zclient._make_local_http_client()
     try:
-        assert isinstance(c, httpx.Client)
+        assert isinstance(c, httpx2.Client)
         transport = c._transport
-        assert isinstance(transport, httpx.HTTPTransport)
+        assert isinstance(transport, httpx2.HTTPTransport)
         # _pool is httpcore.ConnectionPool; http1/http2 are stored on it.
         pool = transport._pool
         assert pool._http1 is True
@@ -52,8 +52,8 @@ def test_get_local_zotero_client_uses_http1_transport(monkeypatch):
     assert client is not None
     assert captured["kwargs"].get("local") is True
     passed = captured["kwargs"].get("client")
-    assert isinstance(passed, httpx.Client)
-    assert isinstance(passed._transport, httpx.HTTPTransport)
+    assert isinstance(passed, httpx2.Client)
+    assert isinstance(passed._transport, httpx2.HTTPTransport)
     assert passed._transport._pool._http2 is False
 
     # Restore for hygiene.
@@ -80,7 +80,7 @@ def test_get_zotero_client_uses_http1_only_when_local(monkeypatch):
 
     zclient.get_zotero_client()
     local_client = captured["kwargs"].get("client")
-    assert isinstance(local_client, httpx.Client)
+    assert isinstance(local_client, httpx2.Client)
     assert local_client._transport._pool._http2 is False
 
     captured.clear()

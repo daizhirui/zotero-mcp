@@ -19,7 +19,9 @@ classifiers = [
     "Operating System :: OS Independent",
 ]
 dependencies = [
-    "pyzotero>=1.8.0",
+    # pyzotero 1.15+ runs on httpx2, and client.py passes it an httpx2.Client.
+    "pyzotero>=1.16.0",
+    "httpx2>=2.0",
     "mcp>=1.2.0",
     "python-dotenv>=1.0.0",
     "markitdown[pdf]",

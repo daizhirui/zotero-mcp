@@ -2031,7 +2031,10 @@ def delete_item(
         )
         resp = write_zot.client.patch(
             url=url,
-            headers={"If-Unmodified-Since-Version": str(item["version"])},
+            headers={
+                **write_zot.default_headers(),
+                "If-Unmodified-Since-Version": str(item["version"]),
+            },
             content=json.dumps({"deleted": 1}),
         )
         if resp.status_code in (200, 204):
@@ -2376,7 +2379,10 @@ def merge_duplicates(
                     write_zot.endpoint,
                     f"/{write_zot.library_type}/{write_zot.library_id}/items/{dup_key}",
                 )
-                headers = {"If-Unmodified-Since-Version": str(version)}
+                headers = {
+                    **write_zot.default_headers(),
+                    "If-Unmodified-Since-Version": str(version),
+                }
                 resp = write_zot.client.patch(
                     url=url,
                     headers=headers,

@@ -33,6 +33,7 @@ class _FakeZoteroForDelete:
     def __init__(self, items, patch_status=204):
         self._items = items
         self.endpoint = "https://api.zotero.org"
+        self.default_headers = lambda: {"Authorization": "Bearer test-key"}
         self.library_type = "users"
         self.library_id = "12345"
         self.client = _FakeHttpxClient(status_code=patch_status)
@@ -186,3 +187,5 @@ class TestDeleteItemPatchShape:
         server.delete_item(item_key="BOOK0001", ctx=DummyContext())
 
         assert fake.client.calls[0]["headers"]["If-Unmodified-Since-Version"] == "99"
+        # pyzotero 1.15+ adds auth per request, so a raw PATCH must send it itself
+        assert fake.client.calls[0]["headers"]["Authorization"] == "Bearer test-key"

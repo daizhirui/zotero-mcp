@@ -188,6 +188,7 @@ class FakeZoteroForAnnotationDelete:
     def __init__(self, items, patch_status=204):
         self._items = items
         self.endpoint = "https://api.zotero.org"
+        self.default_headers = lambda: {"Authorization": "Bearer test-key"}
         self.library_type = "users"
         self.library_id = "12345"
         self.client = FakeHttpxClient(status_code=patch_status)
