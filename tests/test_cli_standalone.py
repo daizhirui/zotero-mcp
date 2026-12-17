@@ -1,22 +1,22 @@
 """Tests for the standalone CLI module (zotero-cli entry point)."""
 
-import sys
 from unittest.mock import MagicMock, create_autospec, patch
 
 import pytest
 
 import zotero_mcp.tools.write as write_tools
+from zotero_mcp._context import Context
 from zotero_mcp.cli_standalone import (
     CLIContext,
     build_parser,
     cmd_add,
+    cmd_annotations,
+    cmd_attach,
     cmd_edit,
     cmd_notes,
     cmd_search,
     main,
 )
-from zotero_mcp._context import Context
-
 
 # ---------------------------------------------------------------------------
 # CLIContext
@@ -38,9 +38,10 @@ class TestCLIContext:
         ctx.warning("watch out")
         assert "watch out" in capsys.readouterr().err
 
-    def test_error_always_prints(self, capsys):
+    def test_error_prints_when_flushed(self, capsys):
         ctx = CLIContext(verbose=False)
         ctx.error("boom")
+        ctx.flush_errors()
         assert "boom" in capsys.readouterr().err
 
 
@@ -124,6 +125,10 @@ class TestParser:
         args = self.parser.parse_args(["ann", "list"])
         assert args.command in ("annotations", "ann")
         assert args.subcommand == "list"
+
+    def test_annotations_list_json_format(self):
+        args = self.parser.parse_args(["annotations", "list", "--format", "json"])
+        assert args.format == "json"
 
     def test_collections_alias_coll(self):
         args = self.parser.parse_args(["coll", "search", "my collection"])
@@ -217,6 +222,32 @@ class TestParser:
 # main() dispatch
 # ---------------------------------------------------------------------------
 
+
+def test_cmd_annotations_passes_json_format(capsys):
+    args = MagicMock(
+        subcommand="list",
+        item_key="PAPER001",
+        pdf_extraction=False,
+        limit=100,
+        format="json",
+        verbose=False,
+        # MagicMock answers every attribute with a truthy mock, so any flag
+        # the CLI reads via getattr() has to be pinned here or it reads as set.
+        json_out=False,
+    )
+    mock_annotations = MagicMock()
+    mock_annotations.list_annotations.return_value = "[]"
+
+    with patch("zotero_mcp.cli_standalone.setup_zotero_environment"):
+        with patch(
+            "zotero_mcp.cli_standalone._import_tools",
+            return_value=(MagicMock(), MagicMock(), mock_annotations, MagicMock(), MagicMock()),
+        ):
+            cmd_annotations(args)
+
+    assert mock_annotations.list_annotations.call_args.kwargs["format"] == "json"
+    assert capsys.readouterr().out.strip() == "[]"
+
 class TestMain:
     def test_no_command_prints_help_and_exits_0(self, capsys):
         with patch("sys.argv", ["zotero-cli"]):
@@ -261,6 +292,9 @@ class TestCmdSearch:
             verbose=False, mode="items", query="test", qmode="titleCreatorYear",
             limit=10, collection=None, conditions=None, join_mode="all",
             sort_by=None, sort_direction="asc", filters=None,
+            # MagicMock answers every attribute with a truthy mock, so any
+            # flag the CLI reads via getattr() has to be pinned here.
+            json_out=False,
         )
         defaults.update(kwargs)
         return MagicMock(**defaults)
@@ -357,6 +391,19 @@ class TestCmdNotes:
         call_kwargs = mock_annotations.create_note.call_args.kwargs
         assert call_kwargs["tags"] == ["a", "b", "c"]
 
+    def test_update_passes_append(self):
+        args = MagicMock(subcommand="update", item_key="NOTE0001", text="more **text**", append=True, verbose=False)
+        mock_annotations = MagicMock()
+        mock_annotations.update_note.return_value = "ok"
+
+        with patch("zotero_mcp.cli_standalone.setup_zotero_environment"):
+            with patch("zotero_mcp.cli_standalone._import_tools",
+                       return_value=(MagicMock(), MagicMock(), mock_annotations, MagicMock(), MagicMock())):
+                cmd_notes(args)
+
+        call_kwargs = mock_annotations.update_note.call_args.kwargs
+        assert (call_kwargs["note_text"], call_kwargs["append"]) == ("more **text**", True)
+
 
 # ---------------------------------------------------------------------------
 # cmd_edit
@@ -425,6 +472,39 @@ class TestCmdEdit:
         call_kwargs = mock_write.update_item.call_args.kwargs
         assert call_kwargs["add_tags"] == ["tag1", "tag2", "tag3"]
 
+    def test_edit_takes_a_json_array_for_tags_with_commas(self):
+        args = self._args(remove_tags='["Barrel organ, Hydraulic", "Organ"]')
+        mock_write = MagicMock()
+        mock_write.update_item.return_value = "ok"
+
+        with patch("zotero_mcp.cli_standalone.setup_zotero_environment"):
+            with patch("zotero_mcp.cli_standalone._import_tools",
+                       return_value=(MagicMock(), MagicMock(), MagicMock(), mock_write, MagicMock())):
+                cmd_edit(args)
+
+        call_kwargs = mock_write.update_item.call_args.kwargs
+        assert call_kwargs["remove_tags"] == ["Barrel organ, Hydraulic", "Organ"]
+
+
+# ---------------------------------------------------------------------------
+# CLIContext
+# ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# tags (removed)
+# ---------------------------------------------------------------------------
+
+def test_the_tags_command_is_gone(capsys):
+    """Deprecated in 0.15.2 for `batch --add-tags/--remove-tags`, with removal
+    announced for 0.17; `get tags` (listing) is a different command and stays."""
+    parser = build_parser()
+    with pytest.raises(SystemExit) as exc:
+        parser.parse_args(["tags", "--tag", "a", "--add", "b"])
+    assert exc.value.code == 2
+    assert "invalid choice: 'tags'" in capsys.readouterr().err
+    assert parser.parse_args(["get", "tags"]).subcommand == "tags"
+    assert parser.parse_args(["batch", "--tag", "a", "--add-tags", "b"]).add_tags == "b"
+
 
 # ---------------------------------------------------------------------------
 # cmd_add
@@ -441,7 +521,7 @@ class TestCmdAdd:
     def _args(self, **kwargs):
         defaults = dict(
             verbose=False, collections=None, collection=None, tags=None,
-            if_exists="file", create_collections=False,
+            if_exists="file", create_collections=False, attach_file=None,
         )
         defaults.update(kwargs)
         return MagicMock(**defaults)
@@ -516,7 +596,7 @@ class TestCmdAdd:
         assert call_kwargs["create_missing_collections"] is True
 
     def test_add_doi_default_if_exists_is_file(self):
-        """The CLI defaults to convergent behavior; MCP keeps 'duplicate'."""
+        """The CLI and MCP both default to convergent behavior."""
         args = self._args(subcommand="doi", doi="10.1234/test",
                           attach_mode="auto")
         mock_write = self._run(args)
@@ -577,3 +657,42 @@ class TestCmdAdd:
         call_kwargs = mock_write.add_by_csl_json.call_args.kwargs
         assert call_kwargs["file_path"] == "/tmp/refs.json"
         assert call_kwargs["csl_json"] is None
+
+
+class TestCmdAttach:
+    """`attach --link` reaches attach_file(link_mode="linked"); without it the
+    upload default is untouched. Autospec means a kwarg the tool lacks fails here."""
+
+    def _run(self, argv):
+        mock_write = MagicMock()
+        mock_write.attach_file = create_autospec(
+            write_tools.attach_file, return_value="ok")
+        args = build_parser().parse_args(["attach", *argv])
+        with patch("zotero_mcp.cli_standalone.setup_zotero_environment"):
+            with patch("zotero_mcp.cli_standalone._import_tools",
+                       return_value=(MagicMock(), MagicMock(), MagicMock(),
+                                     mock_write, MagicMock())):
+                cmd_attach(args)
+        return mock_write.attach_file.call_args.kwargs
+
+    def test_default_still_uploads(self):
+        kwargs = self._run(["ABCD2345", "--file", "/tmp/paper.pdf"])
+        assert kwargs["link_mode"] == "import"
+        assert kwargs["file_path"] == "/tmp/paper.pdf"
+
+    def test_link_flag_links_in_place(self):
+        kwargs = self._run(["ABCD2345", "--file", "/tmp/paper.pdf", "--link"])
+        assert kwargs["link_mode"] == "linked"
+        assert kwargs["file_path"] == "/tmp/paper.pdf"
+        assert kwargs["url"] is None
+
+    def test_link_flag_forwards_filename_as_title(self):
+        kwargs = self._run(["ABCD2345", "--file", "/tmp/paper.pdf", "--link",
+                            "--filename", "Smith 2020"])
+        assert kwargs["link_mode"] == "linked"
+        assert kwargs["filename"] == "Smith 2020"
+
+    def test_link_flag_defaults_to_false_in_parser(self):
+        parser = build_parser()
+        assert parser.parse_args(["attach", "ABCD2345", "--file", "x.pdf"]).link is False
+        assert parser.parse_args(["attach", "ABCD2345", "--file", "x.pdf", "--link"]).link is True

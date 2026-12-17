@@ -50,10 +50,6 @@ def _patch_file_valid(monkeypatch):
     monkeypatch.setattr("os.path.isabs", lambda p: p.startswith("/"))
     monkeypatch.setattr("os.path.realpath", lambda p: p)
     monkeypatch.setattr("os.path.isfile", lambda p: True)
-    # _attach_stored_file chdirs into the file's directory (a fake path here)
-    # to work around pyzotero storing a full-path filename; neutralize it.
-    monkeypatch.setattr("os.chdir", lambda p: None)
-    monkeypatch.setattr("os.getcwd", lambda: "/")
 
 
 def _parent_item(key="PARENT01", item_type="journalArticle", title="A Paper"):
@@ -91,10 +87,9 @@ class TestFileAttachments:
 
         assert len(zot.attachments) == 1
         assert zot.attachments[0]["parentid"] == "PARENT01"
-        # Bare basename (as title and filename) — no directory path reaches
-        # the Zotero server, which would reject it.
+        # Title plus full path: pyzotero sends the basename as the stored name.
         assert zot.attachments[0]["files"] == [
-            ("supplement.pdf", "supplement.pdf")
+            ("supplement.pdf", "/papers/supplement.pdf")
         ]
         assert "Attached (1)" in result
         assert "supplement.pdf" in result

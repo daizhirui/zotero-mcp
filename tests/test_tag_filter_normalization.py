@@ -7,6 +7,10 @@ which agents sometimes confuse with the filter shape). pyzotero's `tag=`
 parameter wants list[str] — the normalizer collapses all inputs to that.
 """
 
+import sys
+import types
+from pathlib import Path
+
 import pytest
 
 from zotero_mcp.tools._helpers import _normalize_tag_filter
@@ -76,11 +80,11 @@ class _SearchableFake:
     """Minimal pyzotero stub with the methods search_items needs."""
 
     def __init__(self):
-        self.last_params = {}
+        self.requests = []  # every add_parameters call, in order
         self._items_to_return = []
 
     def add_parameters(self, **kwargs):
-        self.last_params = kwargs
+        self.requests.append(kwargs)
 
     def items(self):
         return list(self._items_to_return)
@@ -96,6 +100,19 @@ class TestSearchItemsIntegration:
     """End-to-end: search_items should accept the problematic shapes without
     raising a pydantic validation error AND actually pass the normalized
     list[str] through to pyzotero's ``tag=`` parameter."""
+
+    @pytest.fixture(autouse=True)
+    def fake_home(self, tmp_path, monkeypatch):
+        """Point Path.home() at a scratch directory for every test in this class.
+
+        The fake returns no items, so these calls walk the whole fallback
+        cascade, whose last step reads ``Path.home()/.config/zotero-mcp/
+        config.json`` and searches the index it names (#498).
+        """
+        home = tmp_path / "home"
+        home.mkdir()
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+        return home
 
     def _patch(self, monkeypatch, fake):
         monkeypatch.setattr(
@@ -117,7 +134,7 @@ class TestSearchItemsIntegration:
             ctx=DummyContext(),
         )
         # Normalized to list[str] before hitting pyzotero
-        assert fake.last_params.get("tag") == ["FIXME"]
+        assert fake.requests[0].get("tag") == ["FIXME"]
         # No pydantic explosion; search ran to a clean "no results"
         assert "FIXME" in result
 
@@ -134,7 +151,7 @@ class TestSearchItemsIntegration:
             tag='[{"tag": "FIXME"}]',
             ctx=DummyContext(),
         )
-        assert fake.last_params.get("tag") == ["FIXME"]
+        assert fake.requests[0].get("tag") == ["FIXME"]
         assert "FIXME" in result
 
     def test_search_items_accepts_canonical_list_of_strings(self, monkeypatch):
@@ -150,7 +167,7 @@ class TestSearchItemsIntegration:
             tag=["a", "b"],
             ctx=DummyContext(),
         )
-        assert fake.last_params.get("tag") == ["a", "b"]
+        assert fake.requests[0].get("tag") == ["a", "b"]
         assert "a, b" in result
 
     def test_search_items_no_tag(self, monkeypatch):
@@ -162,4 +179,32 @@ class TestSearchItemsIntegration:
         self._patch(monkeypatch, fake)
 
         server.search_items(query="whatever", ctx=DummyContext())
-        assert "tag" not in fake.last_params or not fake.last_params.get("tag")
+        assert not any(request.get("tag") for request in fake.requests)
+
+    def test_semantic_fallback_reads_the_sandbox_config(self, monkeypatch, fake_home):
+        """The cascade still reaches Strategy 4, but on the config this test wrote."""
+        config_path = fake_home / ".config" / "zotero-mcp" / "config.json"
+        config_path.parent.mkdir(parents=True)
+        config_path.write_text("{}")
+
+        seen = []
+
+        class _NoResults:
+            def search(self, **_kwargs):
+                return {"results": []}
+
+        def _record(path):
+            seen.append(path)
+            return _NoResults()
+
+        stub = types.ModuleType("zotero_mcp.semantic_search")
+        stub.create_semantic_search = _record
+        monkeypatch.setitem(sys.modules, "zotero_mcp.semantic_search", stub)
+
+        from zotero_mcp import server
+        from conftest import DummyContext
+
+        self._patch(monkeypatch, _SearchableFake())
+        server.search_items(query="whatever", ctx=DummyContext())
+
+        assert seen == [str(config_path)]

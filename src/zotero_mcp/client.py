@@ -2,26 +2,58 @@
 Zotero client wrapper for MCP server.
 """
 
+import contextvars
 import functools
+import json
+import logging
 import os
+import re
+import shutil
+import sys
 import threading
+import time
+from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
-import httpx2
+import httpx
 from dotenv import load_dotenv
-from markitdown import MarkItDown
 from pyzotero import zotero
 
-from zotero_mcp.utils import format_creators
+from zotero_mcp import schema
+from zotero_mcp.extract import (
+    categorize_attachment,
+    extract_file,
+    normalize_attachment_priority,
+    pick_by_priority,
+)
+from zotero_mcp.utils import (
+    _paginate,
+    format_creators,
+    html_to_text,
+    is_local_mode,
+    item_display_date,
+    item_display_title,
+    redact_signed_attachment_url,
+)
 from zotero_mcp.webdav import (
     WebDAVNotConfiguredError,
     download_attachment_from_webdav,
 )
 
+logger = logging.getLogger(__name__)
+
 # Load environment variables
 load_dotenv()
+
+# After .env, so ZOTERO_STRICT_SQLITE can be set there too. Every tool imports
+# this module before its first request, so the guard is in place in time.
+from zotero_mcp import strict_sqlite as _strict_sqlite  # noqa: E402
+
+_strict_sqlite.activate_if_requested()
 
 # Serialize all Zotero API access. The local API (port 23119) is single-threaded;
 # concurrent requests from parallel MCP tool threads queue at the network layer and
@@ -60,6 +92,38 @@ class ZoteroApiBusyError(RuntimeError):
     """
 
 
+@contextmanager
+def zotero_api_lock():
+    """Hold the shared Zotero API lock for a block of code.
+
+    The context-manager form of :func:`with_zotero_api_lock`, with identical
+    semantics (bounded acquire, ZoteroApiBusyError for waiters, RLock
+    reentrancy, ZOTERO_MCP_LOCK_TIMEOUT honoured). Use it when only part of a
+    tool touches the Zotero API and the rest is long local work — parsing a
+    downloaded PDF, running a subprocess — that no other tool needs to be
+    blocked behind (#431).
+    """
+    timeout = _lock_timeout()
+    if timeout <= 0:
+        # Opt-out: original unbounded behaviour.
+        with _zotero_api_lock:
+            yield
+        return
+    acquired = _zotero_api_lock.acquire(timeout=timeout)
+    if not acquired:
+        raise ZoteroApiBusyError(
+            f"Another Zotero API operation is still in progress and did not "
+            f"release within {timeout:.0f}s. This usually means a previous "
+            f"call is slow or stuck (e.g. a large PDF upload or an "
+            f"unreachable Zotero cloud). Please retry shortly; if it "
+            f"persists, restart the Zotero MCP server."
+        )
+    try:
+        yield
+    finally:
+        _zotero_api_lock.release()
+
+
 def with_zotero_api_lock(func):
     """Serialize Zotero API access across concurrent MCP tool threads.
 
@@ -70,24 +134,8 @@ def with_zotero_api_lock(func):
     """
     @functools.wraps(func)
     def wrapper(*args, **kwargs):
-        timeout = _lock_timeout()
-        if timeout <= 0:
-            # Opt-out: original unbounded behaviour.
-            with _zotero_api_lock:
-                return func(*args, **kwargs)
-        acquired = _zotero_api_lock.acquire(timeout=timeout)
-        if not acquired:
-            raise ZoteroApiBusyError(
-                f"Another Zotero API operation is still in progress and did not "
-                f"release within {timeout:.0f}s. This usually means a previous "
-                f"call is slow or stuck (e.g. a large PDF upload or an "
-                f"unreachable Zotero cloud). Please retry shortly; if it "
-                f"persists, restart the Zotero MCP server."
-            )
-        try:
+        with zotero_api_lock():
             return func(*args, **kwargs)
-        finally:
-            _zotero_api_lock.release()
     return wrapper
 
 
@@ -96,36 +144,221 @@ def with_zotero_api_lock(func):
 # in get_zotero_client(). Keys: "library_id", "library_type".
 _active_library_override: dict[str, str] = {}
 
+# On a shared HTTP server each client session has its own override (#739):
+# the process-wide one above would let one client's switch re-scope every
+# other client's reads and writes. _library_session names the session of the
+# tool call in progress (set by _context.sync_context); None means the
+# process-wide override, which is what stdio and the CLI use.
+_library_session: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "zotero_library_session", default=None,
+)
+_session_library_overrides: dict[str, dict[str, str]] = {}
+#: Sessions whose switch is remembered; the oldest is forgotten past this.
+_MAX_SESSION_OVERRIDES = 1024
+
+
+@contextmanager
+def library_session(session: str | None):
+    """Scope library switches and lookups in this block to *session*."""
+    token = _library_session.set(session)
+    try:
+        yield
+    finally:
+        _library_session.reset(token)
+
+
+def _current_override() -> dict[str, str]:
+    session = _library_session.get()
+    if session is None:
+        return _active_library_override
+    return _session_library_overrides.get(session, {})
+
 
 def set_active_library(library_id: str, library_type: str) -> None:
     """Set runtime library override for all subsequent get_zotero_client() calls."""
-    _active_library_override["library_id"] = library_id
-    _active_library_override["library_type"] = library_type
+    session = _library_session.get()
+    if session is None:
+        _active_library_override["library_id"] = library_id
+        _active_library_override["library_type"] = library_type
+        return
+    _session_library_overrides.pop(session, None)
+    _session_library_overrides[session] = {
+        "library_id": library_id, "library_type": library_type,
+    }
+    while len(_session_library_overrides) > _MAX_SESSION_OVERRIDES:
+        _session_library_overrides.pop(next(iter(_session_library_overrides)))
 
 
 def clear_active_library() -> None:
     """Clear runtime library override, reverting to environment variable defaults."""
-    _active_library_override.clear()
+    session = _library_session.get()
+    if session is None:
+        _active_library_override.clear()
+    else:
+        _session_library_overrides.pop(session, None)
 
 
 def get_active_library() -> dict[str, str]:
     """Return the current active library override (empty dict if using defaults)."""
-    return dict(_active_library_override)
+    return dict(_current_override())
 
 
-def _make_local_http_client() -> httpx2.Client:
-    """Return an httpx2.Client pinned to HTTP/1.1 for the local Zotero server.
+@contextmanager
+def temporary_active_library(library_id: str, library_type: str):
+    """Context manager to temporarily override the active library.
 
-    Zotero 8's local server (port 23119) only speaks HTTP/1.0. httpx2 defaults
+    Restores the previous active library state (or clears it if there was none)
+    when exiting the context.
+
+    ``_active_library_override`` is a module-level global, not thread-local, so
+    this must only be used while holding ``_zotero_api_lock`` (i.e. inside a
+    ``with_zotero_api_lock``-wrapped tool) — otherwise a concurrent call could
+    see, or override, another thread's active library mid-operation.
+    """
+    previous = get_active_library()
+    set_active_library(library_id, library_type)
+    try:
+        yield
+    finally:
+        if previous:
+            set_active_library(previous["library_id"], previous["library_type"])
+        else:
+            clear_active_library()
+
+
+def get_active_group_id() -> int:
+    """group_id (0 = personal, else Zotero groupID) of the library
+    ``get_zotero_client()`` is currently scoped to."""
+
+    override = _current_override()
+    library_id = override.get("library_id") or os.getenv("ZOTERO_LIBRARY_ID") or "0"
+    library_type = override.get("library_type") or os.getenv("ZOTERO_LIBRARY_TYPE", "user")
+    if library_type == "group":
+        try:
+            return int(library_id)
+        except (TypeError, ValueError):
+            return 0
+    return 0
+
+
+@functools.lru_cache(maxsize=1)
+def _pyzotero_httpx() -> ModuleType:
+    """Return the HTTP library the installed pyzotero is built against.
+
+    pyzotero 1.15 swapped ``httpx`` for ``httpx2`` — httpx 2.x, published
+    under its own package name, with a disjoint class hierarchy. That matters
+    to anything we hand pyzotero, because it funnels every response through::
+
+        try:
+            resp.raise_for_status()
+        except httpx2.HTTPError as exc:
+            error_handler(self, resp, exc)
+
+    A response produced by an ``httpx`` client is not caught there, so
+    ``error_handler`` never runs: no server backoff is recorded, no 429 is
+    retried, and every error status reaches our call sites as a raw
+    ``httpx.HTTPStatusError`` instead of the typed pyzotero exception they are
+    written against (#512).
+
+    The floor in pyproject.toml is ``pyzotero>=1.13.5``, which spans both eras,
+    so resolve the module out of pyzotero rather than importing either name
+    directly. Cached because the answer cannot change within a process — and so
+    the fallback below warns once rather than on every client we build.
+    """
+    defining_module = sys.modules.get(zotero.Zotero.__module__)
+    for name in ("httpx2", "httpx"):
+        module = getattr(defining_module, name, None)
+        if module is not None:
+            return module
+    logger.warning(
+        "Could not determine which HTTP library pyzotero uses; falling back to "
+        "httpx %s. If pyzotero is built against a different one, errors from "
+        "the local Zotero API will bypass its typed error handling (#512).",
+        httpx.__version__,
+    )
+    return httpx
+
+
+# Timeouts for the injected local httpx client. pyzotero only passes an
+# explicit per-request timeout on its READ paths; Zotero._write() and
+# authorize_local() hand the request straight to self.client with no timeout
+# kwarg. pyzotero's own default client sets one at construction, but we supply
+# our own client (for the HTTP/1.1 pin below), so without these constants every
+# local write would inherit httpx's 5s default — and authorize_local() would
+# time out about five seconds into a modal dialog nobody could answer that fast.
+_LOCAL_READ_TIMEOUT = 30.0
+_LOCAL_WRITE_TIMEOUT = 120.0
+# Kept under FastMCP's ~60s client timeout so the MCP tool reports a real
+# outcome instead of the transport dying first.
+_LOCAL_AUTHORIZE_TIMEOUT = 55.0
+
+
+def _make_local_http_client(timeout: float = _LOCAL_READ_TIMEOUT) -> Any:
+    """Return an HTTP client pinned to HTTP/1.1 for the local Zotero server.
+
+    Zotero 8's local server (port 23119) only speaks HTTP/1.0. httpx defaults
     to attempting HTTP/2 negotiation, which the local server rejects with 502
     Bad Gateway — every tool call fails even though the MCP starts cleanly
     (#160). Forcing http1=True / http2=False on the transport keeps requests
     on HTTP/1.1 and the local API answers normally.
+
+    Local mode is the only path where we supply the client rather than letting
+    pyzotero build its own, so it is the only one that can get the library
+    wrong. Build it from :func:`_pyzotero_httpx` so the responses it produces
+    are the ones pyzotero's own error handling recognises (#512). Both
+    libraries spell these transport options identically, so the HTTP/1.1 pin
+    above crosses the switch unchanged.
+
+    The explicit timeout is load-bearing, not tidying: see the comment on the
+    constants above. Connect stays short because the server is on loopback —
+    if it isn't listening we want to know immediately, not in two minutes.
     """
-    return httpx2.Client(
-        transport=httpx2.HTTPTransport(http1=True, http2=False),
+    http = _pyzotero_httpx()
+    return http.Client(
+        transport=http.HTTPTransport(http1=True, http2=False),
         follow_redirects=True,
+        timeout=http.Timeout(timeout, connect=5.0),
     )
+
+
+def _apply_default_headers(zot: zotero.Zotero) -> zotero.Zotero:
+    """Restore the pyzotero headers that supplying our own client drops.
+
+    pyzotero only calls default_headers() when it builds the httpx client
+    itself, so an injected client sends neither User-Agent nor
+    Zotero-API-Version: 3. Harmless while we only read; worth having once we
+    start writing.
+
+    Authorization is stripped deliberately. In hybrid mode this client is
+    built with the zotero.org API key, and default_headers() turns that into
+    `Authorization: Bearer <key>` — which would send a cloud credential to a
+    local HTTP server that has no use for it. Local writes authenticate with
+    Zotero-API-Key instead, attached per-request by pyzotero.
+    """
+    try:
+        headers = {
+            name: value
+            for name, value in zot.default_headers().items()
+            if name.lower() != "authorization"
+        }
+        zot.client.headers.update(headers)
+    except Exception:
+        pass
+    return zot
+
+
+def _with_api_url(zot: zotero.Zotero) -> zotero.Zotero:
+    """Point a web API client at ZOTERO_API_URL when it is set.
+
+    For a self-hosted server that speaks the Zotero Web API (e.g. altero) in
+    place of api.zotero.org — the counterpart of Zotero desktop's
+    extensions.zotero.api.url. pyzotero hard-codes its endpoint but reads it
+    from the instance on every request, so overriding the attribute is enough.
+    """
+    url = os.getenv("ZOTERO_API_URL", "").strip()
+    if url:
+        zot.endpoint = url.rstrip("/")
+    return zot
 
 
 @dataclass
@@ -136,6 +369,8 @@ class AttachmentDetails:
     title: str
     filename: str
     content_type: str
+    #: The parent's other file attachments as ``(key, filename)`` (#895).
+    other_attachments: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass
@@ -161,7 +396,7 @@ def get_zotero_client() -> zotero.Zotero:
         ValueError: If required environment variables are missing.
     """
     # Runtime overrides take precedence over environment variables
-    override = _active_library_override
+    override = _current_override()
     library_id = override.get("library_id") or os.getenv("ZOTERO_LIBRARY_ID")
     library_type = override.get("library_type") or os.getenv("ZOTERO_LIBRARY_TYPE", "user")
     api_key = os.getenv("ZOTERO_API_KEY")
@@ -178,13 +413,14 @@ def get_zotero_client() -> zotero.Zotero:
             "or use ZOTERO_LOCAL=true for local Zotero instance."
         )
 
-    return zotero.Zotero(
+    zot = zotero.Zotero(
         library_id=library_id,
         library_type=library_type,
         api_key=api_key,
         local=local,
         client=_make_local_http_client() if local else None,
     )
+    return _apply_default_headers(zot) if local else _with_api_url(zot)
 
 
 def get_local_zotero_client() -> zotero.Zotero | None:
@@ -201,13 +437,15 @@ def get_local_zotero_client() -> zotero.Zotero | None:
     try:
         # Create a local client - library_id 0 is the default for local.
         # HTTP/1.1-only transport for compatibility with Zotero 8's local
-        # server (#160) — httpx2 default HTTP/2 negotiation returns 502.
-        client = zotero.Zotero(
-            library_id="0",
-            library_type="user",
-            api_key=None,
-            local=True,
-            client=_make_local_http_client(),
+        # server (#160) — httpx default HTTP/2 negotiation returns 502.
+        client = _apply_default_headers(
+            zotero.Zotero(
+                library_id="0",
+                library_type="user",
+                api_key=None,
+                local=True,
+                client=_make_local_http_client(),
+            )
         )
         # Test connection by making a simple request
         client.items(limit=1)
@@ -233,11 +471,13 @@ def get_web_zotero_client() -> zotero.Zotero | None:
     if not library_id or not api_key:
         return None
 
-    return zotero.Zotero(
-        library_id=library_id,
-        library_type=library_type,
-        api_key=api_key,
-        local=False,
+    return _with_api_url(
+        zotero.Zotero(
+            library_id=library_id,
+            library_type=library_type,
+            api_key=api_key,
+            local=False,
+        )
     )
 
 
@@ -245,6 +485,357 @@ def is_local_zotero_available() -> bool:
     """Check if local Zotero instance is running and accessible."""
     client = get_local_zotero_client()
     return client is not None
+
+
+# ---------------------------------------------------------------------------
+# Local API write access (Zotero 10+)
+#
+# Writing through the local API needs two things the read path never sends: a
+# Zotero-Server-ID header identifying the Zotero database, and a local API key
+# the user grants through a dialog in the Zotero app. The key is unrelated to
+# a zotero.org API key and cannot be created ahead of time.
+# ---------------------------------------------------------------------------
+
+ZOTERO_MCP_CONFIG_PATH = Path.home() / ".config" / "zotero-mcp" / "config.json"
+
+LOCAL_API_KEY_ENV = "ZOTERO_LOCAL_API_KEY"
+LOCAL_SERVER_ID_ENV = "ZOTERO_LOCAL_SERVER_ID"
+LOCAL_WRITE_ENV = "ZOTERO_LOCAL_WRITE"
+DEFAULT_APP_NAME = "Zotero MCP"
+
+# Credentials granted during this process, before/instead of anything on disk.
+_local_write_state: dict[str, Any] = {}
+# Cached capability probe: {"server_id": str | None, "checked_at": float}
+_local_probe_cache: dict[str, Any] = {}
+# A negative probe is re-checked after this long, so upgrading or restarting
+# Zotero mid-session recovers without restarting the MCP server.
+_LOCAL_PROBE_NEGATIVE_TTL = 60.0
+
+# Deliberately NOT _zotero_api_lock. Authorization blocks until a human clicks
+# a button; holding the shared API lock that long would push every other tool
+# past its bounded 45s acquire. This lock exists only to stop two dialogs from
+# being opened at once, so it is always acquired non-blocking.
+_local_auth_lock = threading.Lock()
+
+
+class ZoteroAuthInProgressError(RuntimeError):
+    """Raised when an authorization dialog is already open."""
+
+
+def load_zotero_mcp_config() -> dict:
+    """Return the parsed ``~/.config/zotero-mcp/config.json``, or ``{}``.
+
+    Missing file or parse errors yield an empty dict so callers can use
+    ``.get(...)`` chains without guarding. Callers that intend to write the
+    file back must use ``_readable_config_for_update`` instead — an empty dict
+    here does not distinguish "no config" from "could not read it", and
+    rewriting on the latter would discard the user's other settings.
+    """
+    try:
+        return _readable_config_for_update()
+    except OSError:
+        return {}
+
+
+def _readable_config_for_update() -> dict:
+    """Parse the config file for a read-modify-write. Raises if unreadable.
+
+    A config that exists but cannot be parsed must not be silently replaced:
+    it also holds ``semantic_search`` and ``client_env``, and treating a
+    transient read failure or a hand-editing typo as "empty" would drop both.
+    """
+    return read_config_for_update(ZOTERO_MCP_CONFIG_PATH)
+
+
+def read_config_for_update(path: str | Path) -> dict:
+    """``_readable_config_for_update`` for any config path. Raises OSError
+    when the file exists but is not a JSON object (or not valid UTF-8 / JSON)."""
+    path = Path(path)
+    if not path.exists():
+        return {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f) or {}
+    except ValueError as e:  # JSONDecodeError and UnicodeDecodeError
+        raise OSError(
+            f"{path} is not valid JSON ({e}). Fix or remove "
+            "the file; refusing to overwrite it and lose the other settings."
+        ) from e
+    if not isinstance(data, dict):
+        raise OSError(f"{path} does not hold a JSON object; refusing to overwrite it.")
+    return data
+
+
+def _local_write_enabled() -> bool:
+    """Honour the ZOTERO_LOCAL_WRITE kill switch. Unset or "auto" means on."""
+    raw = os.getenv(LOCAL_WRITE_ENV, "").strip().lower()
+    if not raw or raw == "auto":
+        return True
+    return raw in {"true", "yes", "1"}
+
+
+def probe_local_server_id(timeout: float = 3.0, force: bool = False) -> str | None:
+    """Return the local Zotero server ID, or None if this build has no writes.
+
+    Every local API response carries a Zotero-Server-ID header; a build that
+    predates local write support carries none. GET /api/ (the trailing slash
+    matters — bare /api is a 404) is the cheapest way to ask.
+
+    Never called at import or from the write path itself: only the capability
+    tool, the CLI, and the message shown when writes are unavailable.
+    """
+    cached_at = _local_probe_cache.get("checked_at")
+    if not force and cached_at is not None:
+        server_id = _local_probe_cache.get("server_id")
+        if server_id or (time.monotonic() - cached_at) < _LOCAL_PROBE_NEGATIVE_TTL:
+            return server_id
+
+    # Deliberately not ZOTERO_LOCAL_PORT: pyzotero hardcodes port 23119 for
+    # local mode, so probing anywhere else could report "writes supported"
+    # for a server the writes will never reach. By IP, as pyzotero >=1.15.2
+    # does: Zotero listens on 127.0.0.1 only, and "localhost" can resolve to
+    # ::1 first or be routed through a proxy.
+    server_id = None
+    reachable = False
+    try:
+        with _make_local_http_client(timeout) as http:
+            resp = http.get("http://127.0.0.1:23119/api/")
+            reachable = True
+            server_id = resp.headers.get("zotero-server-id")
+    except Exception:
+        server_id = None
+
+    _local_probe_cache["server_id"] = server_id
+    # A missing header means two different things: nothing answered at all
+    # (Zotero is closed), or a Zotero without the write API answered (#744).
+    _local_probe_cache["reachable"] = reachable
+    _local_probe_cache["checked_at"] = time.monotonic()
+    return server_id
+
+
+def local_server_unreachable() -> bool:
+    """Whether the last probe found nothing listening on 127.0.0.1:23119.
+
+    False when Zotero answered, and when no probe has said otherwise.
+    """
+    probe_local_server_id()
+    return _local_probe_cache.get("reachable") is False
+
+
+def get_local_write_credentials() -> tuple[str | None, str | None, str | None]:
+    """Return (api_key, server_id, source) for local writes.
+
+    Precedence: credentials granted in this process, then the environment,
+    then the config file. Source is "session", "env", "config" or None.
+    """
+    if key := _local_write_state.get("key"):
+        return key, _local_write_state.get("server_id"), "session"
+
+    if key := os.getenv(LOCAL_API_KEY_ENV, "").strip():
+        return key, os.getenv(LOCAL_SERVER_ID_ENV, "").strip() or None, "env"
+
+    stored = load_zotero_mcp_config().get("local_api") or {}
+    if key := stored.get("key"):
+        return key, stored.get("server_id"), "config"
+
+    return None, None, None
+
+
+def _local_key_remembered() -> bool | None:
+    """Whether the active key was granted with "Always Allow", if we know."""
+    _key, _server_id, source = get_local_write_credentials()
+    if source == "session":
+        return _local_write_state.get("remember")
+    if source == "config":
+        return (load_zotero_mcp_config().get("local_api") or {}).get("remember")
+    return None
+
+
+def _write_config(config: dict) -> None:
+    """Persist the config file, owner-only, replacing it atomically."""
+    from zotero_mcp.utils import write_json_atomic
+
+    write_json_atomic(ZOTERO_MCP_CONFIG_PATH, config)
+
+
+def store_local_write_credentials(
+    key: str, server_id: str | None, remember: bool, app_name: str = DEFAULT_APP_NAME
+) -> Path | None:
+    """Cache credentials for this process and persist them. Returns the path.
+
+    Persisted under its own ``local_api`` section rather than ``client_env``,
+    which ``setup_helper._write_standalone_config`` rebuilds from scratch on
+    every ``zotero-mcp setup`` run and would silently drop the key.
+
+    Returns None if the file could not be written, including when it exists
+    but cannot be parsed — the session copy is still set, so the caller can
+    keep working and warn.
+    """
+    _local_write_state.update({"key": key, "server_id": server_id, "remember": remember})
+
+    try:
+        config = _readable_config_for_update()
+        config["local_api"] = {
+            "key": key,
+            "server_id": server_id,
+            "remember": remember,
+            "app_name": app_name,
+            "granted": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        _write_config(config)
+        return ZOTERO_MCP_CONFIG_PATH
+    except OSError:
+        return None
+
+
+def clear_local_write_credentials() -> bool:
+    """Forget the local API key. True if anything was actually cleared.
+
+    Covers the session copy as well as the stored one, so a key granted during
+    this run reports honestly instead of "nothing to remove". A key supplied
+    through the environment cannot be cleared from here — the caller is
+    expected to say so.
+    """
+    cleared = bool(_local_write_state)
+    _local_write_state.clear()
+
+    try:
+        config = _readable_config_for_update()
+    except OSError:
+        return cleared
+    if "local_api" not in config:
+        return cleared
+    del config["local_api"]
+    try:
+        _write_config(config)
+        return True
+    except OSError:
+        return cleared
+
+
+def get_local_write_client() -> zotero.Zotero | None:
+    """Return a local Zotero client authorized to write, or None.
+
+    None — never an exception — when local writes are switched off, when we
+    aren't in local mode, or when no key has been granted yet. Callers treat
+    that as "fall back to the web API".
+    """
+    if not _local_write_enabled() or not is_local_mode():
+        return None
+
+    key, server_id, _source = get_local_write_credentials()
+    if not key:
+        return None
+
+    override = _current_override()
+    library_type = override.get("library_type") or os.getenv("ZOTERO_LIBRARY_TYPE", "user")
+    library_id = override.get("library_id") or os.getenv("ZOTERO_LIBRARY_ID")
+    # The local API addresses the user library as users/0 whatever the web
+    # user id is; a group keeps its real numeric id.
+    if not library_type.startswith("group"):
+        library_id = "0"
+    elif not library_id:
+        # A group with no id is a broken configuration, but this factory
+        # promises None rather than an exception — pyzotero would raise
+        # MissingCredentialsError, which no caller is catching.
+        return None
+
+    zot = zotero.Zotero(
+        library_id=library_id,
+        library_type=library_type,
+        api_key=None,
+        local=True,
+        client=_make_local_http_client(_LOCAL_WRITE_TIMEOUT),
+        # Supplying the cached id spares pyzotero a GET /api/ before the first
+        # write of every tool call, since each call builds a fresh client.
+        server_id=server_id or None,
+        local_api_key=key,
+    )
+    return _apply_default_headers(zot)
+
+
+def authorize_local_api(
+    app_name: str = DEFAULT_APP_NAME,
+    timeout: float = _LOCAL_AUTHORIZE_TIMEOUT,
+    persist: bool = True,
+) -> dict:
+    """Ask Zotero for a local API key. Blocks on a dialog in the Zotero app.
+
+    Returns pyzotero's response — a ``key`` and a ``remember`` flag — with the
+    server id added. ``remember`` is False when the user chose "Allow" rather
+    than "Always Allow", which makes the key valid for exactly one write.
+
+    Raises ZoteroAuthInProgressError if a dialog is already open, and lets
+    pyzotero's LocalAPIDeniedError / TooManyRequestsError / UnsupportedParams-
+    Error through for the caller to phrase.
+    """
+    if not _local_auth_lock.acquire(blocking=False):
+        raise ZoteroAuthInProgressError(
+            "A Zotero authorization dialog is already open. Answer it in "
+            "Zotero, then retry."
+        )
+    try:
+        zot = zotero.Zotero(
+            library_id="0",
+            library_type="user",
+            api_key=None,
+            local=True,
+            client=_make_local_http_client(timeout),
+        )
+        result = dict(zot.authorize_local(app_name))
+        result["server_id"] = zot.server_id
+        remember = bool(result.get("remember"))
+
+        # A single-use key is never written to disk. It is consumed by the
+        # first write, and a dead key on disk outranks working web credentials
+        # on every later run — which would turn one stray click on "Allow"
+        # into a permanently broken hybrid setup. Keeping it in the session
+        # still lets this process use it once, and still lets the 401 handler
+        # explain what happened.
+        if persist and remember:
+            result["stored_at"] = store_local_write_credentials(
+                result["key"], zot.server_id, remember, app_name
+            )
+        else:
+            _local_write_state.update(
+                {
+                    "key": result["key"],
+                    "server_id": zot.server_id,
+                    "remember": remember,
+                }
+            )
+        return result
+    finally:
+        _local_auth_lock.release()
+
+
+def get_write_capabilities(probe: bool = True) -> dict[str, Any]:
+    """Describe how (and whether) writes can reach Zotero right now."""
+    local_mode = is_local_mode()
+    key, server_id, source = get_local_write_credentials()
+    has_web = bool(os.getenv("ZOTERO_LIBRARY_ID") and os.getenv("ZOTERO_API_KEY"))
+    probed_id = probe_local_server_id() if (probe and local_mode) else None
+
+    if not local_mode:
+        mode = "web" if has_web else "none"
+    elif key and _local_write_enabled():
+        mode = "local"
+    elif has_web:
+        mode = "hybrid"
+    else:
+        mode = "none"
+
+    return {
+        "mode": mode,
+        "local_mode": local_mode,
+        "local_write_enabled": _local_write_enabled(),
+        "server_supports_local_writes": bool(probed_id),
+        "server_id": probed_id or server_id,
+        "has_local_key": bool(key),
+        "local_key_source": source,
+        "local_key_remember": _local_key_remembered(),
+        "has_web_credentials": has_web,
+    }
 
 
 def format_item_metadata(item: dict[str, Any], include_abstract: bool = True) -> str:
@@ -261,9 +852,15 @@ def format_item_metadata(item: dict[str, Any], include_abstract: bool = True) ->
     data = item.get("data", {})
     item_type = data.get("itemType", "unknown")
 
+    # Type-specific base fields (a statute's title is "nameOfAct"), notes
+    # (whose title is their first line) and standalone attachments (which have
+    # only a filename) all resolve here, so a search result and an item lookup
+    # can never disagree about what something is called (#452, #447).
+    heading = item_display_title(data)
+
     # Basic information
     lines = [
-        f"# {data.get('title', 'Untitled')}",
+        f"# {heading}",
         f"**Type:** {item_type}",
         f"**Item Key:** {data.get('key')}",
     ]
@@ -275,8 +872,12 @@ def format_item_metadata(item: dict[str, Any], include_abstract: bool = True) ->
     if data.get("deleted"):
         lines.append("**Status:** 🗑️ In Trash (recoverable from Zotero Trash view)")
 
-    # Date
-    if date := data.get("date"):
+    if data.get("retracted") is True:
+        lines.append("**Retraction:** Flagged as retracted by Zotero (cached local status)")
+
+    # Date. Resolved the same way as the title: a case's date is
+    # `dateDecided`, a statute's `dateEnacted`, a patent's `issueDate` (#452).
+    if date := item_display_date(data):
         lines.append(f"**Date:** {date}")
 
     # Authors/Creators
@@ -315,8 +916,42 @@ def format_item_metadata(item: dict[str, Any], include_abstract: bool = True) ->
         lines.append(f"**ISBN:** {isbn}")
     if issn := data.get("ISSN"):
         lines.append(f"**ISSN:** {issn}")
-    if url := data.get("url"):
+    if url := redact_signed_attachment_url(data).get("url"):
         lines.append(f"**URL:** {url}")
+
+    # Whatever the branches above did not cover. The formatter knows about
+    # journalArticle and bookSection by name and renders nothing type-specific
+    # for anything else, so a case lost `court`, `docketNumber` and `reporter`
+    # entirely — the whole reason its record looked empty (#452). Rather than
+    # adding a branch per type forever, ask the schema what fields this type
+    # has and show the populated ones that are not already above.
+    _shown = {
+        "key", "itemType", "title", "date", "creators", "tags", "collections",
+        "relations", "abstractNote", "extra", "note", "deleted", "version",
+        "dateAdded", "dateModified", "parentItem", "filename", "contentType",
+        "publicationTitle", "bookTitle", "volume", "issue", "pages",
+        "publisher", "place", "DOI", "ISBN", "ISSN", "url", "shortTitle",
+        "accessDate", "libraryCatalog", "callNumber", "archive",
+        "archiveLocation", "rights", "language",
+    }
+    # The type's own spellings of title and date are already in the heading
+    # and the Date line; showing them again under their raw names would read
+    # as two different pieces of information.
+    try:
+        _shown.add(schema.resolve_field(item_type, "title"))
+        _shown.add(schema.resolve_field(item_type, "date"))
+        _type_fields = schema.valid_fields(item_type)
+    except Exception:
+        _type_fields = set()
+
+    _extra_lines = []
+    for field in sorted(_type_fields - _shown):
+        value = data.get(field)
+        if value and isinstance(value, str):
+            # camelCase -> "Docket Number"
+            label = re.sub(r"(?<!^)(?=[A-Z])", " ", field).title()
+            _extra_lines.append(f"**{label}:** {value}")
+    lines.extend(_extra_lines)
 
     # Extra field often holds citation key / misc metadata
     if extra := data.get("extra"):
@@ -338,6 +973,12 @@ def format_item_metadata(item: dict[str, Any], include_abstract: bool = True) ->
     # Abstract
     if include_abstract and (abstract := data.get("abstractNote")):
         lines.extend(["", "## Abstract", abstract])
+
+    # A note's body IS its content -- there is nothing else to show, and
+    # returning the metadata alone told a caller the note existed while
+    # withholding the only thing they asked for (#447).
+    if item_type == "note" and (note_body := data.get("note")):
+        lines.extend(["", "## Note", html_to_text(note_body)])
 
     # Related Items (dc:relation URIs → item keys)
     dc_relations = data.get("relations", {}).get("dc:relation", [])
@@ -373,19 +1014,49 @@ def generate_bibtex(item: dict[str, Any]) -> str:
         BibTeX formatted string
     """
     data = item.get("data", {})
-    item_key = data.get("key")
+    # The key lives at ``data.key`` in Zotero API responses but only at the
+    # top level in some locally-assembled items; accept either.
+    item_key = data.get("key") or item.get("key")
 
-    # Try Better BibTeX first
+    # A trashed item exports a perfectly plausible entry, and BibTeX has no
+    # field that would say otherwise — markdown shows a trash status and JSON
+    # carries data.deleted, but a BibTeX consumer sees nothing. That gap is
+    # what made a trashed duplicate look like a healthy record to a caller
+    # reading only this format. A comment line is inert to every BibTeX
+    # parser and visible to every human.
+    trash_marker = "% Status: in trash\n" if data.get("deleted") else ""
+
+    # Try Better BibTeX first — it produces better entries and the user's
+    # real pinned citekeys. Any failure falls through to the local generator
+    # below; BBT is an enhancement, never a prerequisite.
     try:
         from zotero_mcp.better_bibtex_client import ZoteroBetterBibTexAPI
-        bibtex = ZoteroBetterBibTexAPI()
 
-        if bibtex.is_zotero_running():
-            return bibtex.export_bibtex(item_key)
+        if item_key:
+            bibtex = ZoteroBetterBibTexAPI()
 
-    except Exception:
-        # Continue to fallback method if Better BibTeX fails
-        pass
+            if bibtex.is_zotero_running():
+                exported = bibtex.export_bibtex(item_key)
+                # Guard the result even though export_bibtex now raises on a
+                # blank export: returning "" here is indistinguishable from
+                # "no BibTeX" and from "no such item", which is the whole
+                # defect being fixed.
+                if exported and exported.strip():
+                    return trash_marker + exported
+                logger.warning(
+                    "Better BibTeX returned no entry for %s; "
+                    "falling back to local BibTeX generation", item_key
+                )
+
+    except Exception as e:
+        # BBT does not index trashed items and returns a null citekey for
+        # them, so a perfectly readable item can fail here. Fall back rather
+        # than fail: the local generator below works from the item data we
+        # already hold.
+        logger.warning(
+            "Better BibTeX export failed for %s (%s); "
+            "falling back to local BibTeX generation", item_key, e
+        )
 
     # Fallback to basic BibTeX generation
     item_type = data.get("itemType", "misc")
@@ -412,30 +1083,54 @@ def generate_bibtex(item: dict[str, Any]) -> str:
         first = creators[0]
         author = first.get("lastName", first.get("name", "").split()[-1] if first.get("name") else "").replace(" ", "")
 
-    year = data.get("date", "")[:4] if data.get("date") else "nodate"
-    cite_key = f"{author}{year}_{item_key}"
+    # Resolved, not read straight off `date` — a case keeps its date in
+    # `dateDecided`, a statute in `dateEnacted` (#452). Take the first
+    # four-digit run rather than the leading four characters: these are
+    # display strings ("8 October 2024"), not ISO dates.
+    _display_date = item_display_date(data)
+    _year_match = re.search(r"\b(\d{4})\b", _display_date) if _display_date else None
+    year = _year_match.group(1) if _year_match else "nodate"
+    # ``item_key`` can be absent on items assembled locally; never render the
+    # literal string "None" into a citekey.
+    cite_key = f"{author}{year}_{item_key}" if item_key else f"{author}{year}"
+    if not cite_key:
+        cite_key = "untitled"
 
     # Build BibTeX entry
     bib_type = type_map.get(item_type, "misc")
     lines = [f"@{bib_type}{{{cite_key},"]
 
-    # Add fields
+    # Add fields. `title` and `date` are resolved through the base-field map
+    # first, so a case or statute exports with its name and year rather than
+    # as an empty `@misc{nodate_KEY}` (#452).
+    resolved = dict(data)
+    if title := item_display_title(data):
+        if title not in ("Untitled", "Untitled Note"):
+            resolved["title"] = title
+
+    # No ("date", "year") entry: the block below already emits `year` from the
+    # resolved four-digit year. Mapping it here as well emitted it twice, the
+    # first time as the raw display string ("8 October 2024"), which is not a
+    # BibTeX year.
     field_mappings = [
         ("title", "title"),
         ("publicationTitle", "journal"),
         ("bookTitle", "booktitle"),
+        ("proceedingsTitle", "booktitle"),
         ("volume", "volume"),
         ("issue", "number"),
         ("pages", "pages"),
         ("publisher", "publisher"),
         ("place", "address"),
         ("DOI", "doi"),
+        ("ISBN", "isbn"),
+        ("ISSN", "issn"),
         ("url", "url"),
         ("abstractNote", "abstract")
     ]
 
     for zotero_field, bibtex_field in field_mappings:
-        if value := data.get(zotero_field):
+        if value := resolved.get(zotero_field):
             # Escape special characters
             value = value.replace("{", "\\{").replace("}", "\\}")
             lines.append(f'  {bibtex_field} = {{{value}}},')
@@ -461,25 +1156,52 @@ def generate_bibtex(item: dict[str, Any]) -> str:
         lines[-1] = lines[-1][:-1]
     lines.append("}")
 
-    return "\n".join(lines)
+    return trash_marker + "\n".join(lines)
+
+
+def configured_attachment_priority() -> tuple[str, ...]:
+    """The user's ``attachment_priority``, or the default if unset/unreadable.
+
+    Imported lazily because ``config`` is not a dependency of this module at
+    import time and a missing config must never break attachment lookup.
+    """
+    try:
+        from zotero_mcp.config import load_config
+
+        configured = load_config().semantic_search.extraction.attachment_priority
+    except Exception:
+        return normalize_attachment_priority(None)
+    return normalize_attachment_priority(configured)
 
 
 def get_attachment_details(
-    zot: zotero.Zotero, item: dict[str, Any]
+    zot: zotero.Zotero, item: dict[str, Any], priority=None
 ) -> AttachmentDetails | None:
     """
     Get attachment details for a Zotero item, finding the most relevant attachment.
 
+    Passing a key that names an attachment *directly* returns that attachment
+    unchanged, without consulting ``priority``. That short-circuit is
+    supported and deliberate: it is how a caller reads one specific file on
+    an item that has several (#378).
+
     Args:
         zot: A Zotero client instance.
         item: A Zotero item dictionary.
+        priority: Attachment kinds in preference order. ``None`` uses the
+            configured ``attachment_priority``. Callers that need one
+            specific kind should say so — ``zotero_read_pdf_pages`` passes
+            ``("pdf",)`` so a markdown-first configuration cannot hand it a
+            file it has no way to read.
 
     Returns:
         AttachmentDetails if found, None otherwise.
     """
     data = item.get("data", {})
     item_type = data.get("itemType")
-    item_key = data.get("key")
+    # Top-level "key" is the reliable one: some API responses (and the local
+    # Zotero server) omit it from the nested data object (#372).
+    item_key = data.get("key") or item.get("key")
 
     # Direct attachment
     if item_type == "attachment":
@@ -490,47 +1212,60 @@ def get_attachment_details(
             content_type=data.get("contentType", ""),
         )
 
+    if priority is None:
+        priority = configured_attachment_priority()
+
     # For regular items, look for child attachments
     try:
-        children = zot.children(item_key)
+        children = _paginate(zot.children, item_key)
 
-        # Group attachments by content type
-        pdfs = []
-        htmls = []
-        others = []
-
+        candidates = []
+        links = set()  # linked URLs: no file to read
         for child in children:
             child_data = child.get("data", {})
-            if child_data.get("itemType") == "attachment":
-                content_type = child_data.get("contentType", "")
-                filename = child_data.get("filename", "")
-                title = child_data.get("title", "Untitled")
-                key = child.get("key", "")
+            if child_data.get("itemType") != "attachment":
+                continue
+            content_type = child_data.get("contentType", "")
+            filename = child_data.get("filename", "")
+            title = child_data.get("title", "Untitled")
+            key = child.get("key", "")
+            if child_data.get("linkMode") == "linked_url":
+                links.add(key)
 
-                # Use MD5 as proxy for size (longer MD5 usually means larger file)
-                size_proxy = len(child_data.get("md5", ""))
+            # Unlike the local path, an attachment we cannot parse ourselves
+            # is still worth returning: the caller tries Zotero's
+            # server-side fulltext index first, which covers formats we have
+            # no reader for (EPUB, DOCX). So an uncategorized attachment
+            # joins the catch-all bucket rather than being dropped.
+            category = categorize_attachment(filename or title, content_type) or "other"
 
-                attachment = (key, title, filename, content_type, size_proxy)
+            # The API exposes no file size, so this only distinguishes a
+            # stored file (32-char md5) from a linked one (no md5) — enough
+            # to prefer a real upload, not a true size ordering.
+            size_proxy = len(child_data.get("md5") or "")
 
-                if content_type == "application/pdf":
-                    pdfs.append(attachment)
-                elif content_type.startswith("text/html"):
-                    htmls.append(attachment)
-                else:
-                    others.append(attachment)
-
-        # Return first match in priority order (PDF > HTML > other)
-        # Sort each category by size (descending) to get largest/most complete file
-        for category in [pdfs, htmls, others]:
-            if category:
-                category.sort(key=lambda x: x[4], reverse=True)
-                key, title, filename, content_type, _ = category[0]
-                return AttachmentDetails(
+            candidates.append((
+                category,
+                size_proxy,
+                AttachmentDetails(
                     key=key,
                     title=title,
                     filename=filename,
                     content_type=content_type,
-                )
+                ),
+            ))
+
+        # By name too, so the article beats a supplement (#895).
+        chosen = pick_by_priority(
+            candidates, priority, identity=lambda att: (att.filename or att.title, att.key)
+        )
+        if chosen is not None:
+            chosen.other_attachments = tuple(
+                (att.key, att.filename or att.title)
+                for _, _, att in candidates
+                if att.key != chosen.key and att.key not in links
+            )
+            return chosen
     except Exception:
         pass
 
@@ -545,14 +1280,28 @@ def download_attachment_file(
     local_client: zotero.Zotero | None = None,
     web_client: zotero.Zotero | None = None,
     enable_webdav: bool = True,
+    in_place: bool = False,
 ) -> AttachmentDownloadResult:
     """
     Download an attachment using the best available source.
 
+    ``in_place=True`` returns a file already in local storage by its own path
+    instead of copying it. Only for callers that read the file and never
+    modify or delete it; anything else must take the copy (#372).
+
     The fallback order is:
-    1. local Zotero API (works with local storage or desktop-managed WebDAV)
-    2. Direct WebDAV access via environment variables
-    3. Zotero Web API (works with Zotero cloud storage)
+    1. local Zotero storage, resolved straight off the local SQLite DB
+    2. local Zotero API (works with local storage or desktop-managed WebDAV)
+    3. Direct WebDAV access via environment variables
+    4. Zotero Web API (works with Zotero cloud storage)
+
+    Step 1 exists because none of the later steps can serve a *linked* file.
+    The local API answers ``/file`` for a linked attachment with a 302 to a
+    ``file://`` URL, which httpx refuses to follow ("unsupported protocol"),
+    and a linked file is by definition never uploaded to WebDAV or Zotero
+    storage — so all three remaining sources fail on an attachment that is
+    sitting readable on the same disk. Reading the path out of the DB avoids
+    the redirect entirely and is faster for ordinary stored files too.
     """
     destination = Path(destination_dir)
     destination.mkdir(parents=True, exist_ok=True)
@@ -563,6 +1312,44 @@ def download_attachment_file(
     def _cleanup_target() -> None:
         if target_path.exists() and target_path.stat().st_size == 0:
             target_path.unlink()
+
+    def _try_local_storage() -> AttachmentDownloadResult | None:
+        """Resolve the attachment off disk via the local Zotero SQLite DB.
+
+        Gated on local mode so a web-API user pointed at a group library never
+        matches an unrelated same-key row in a personal DB that happens to
+        exist on the machine.
+        """
+        try:
+            from zotero_mcp.config import load_config
+            from zotero_mcp.local_db import LocalZoteroReader
+            from zotero_mcp.utils import is_local_mode
+
+            if not is_local_mode():
+                return None
+
+            with LocalZoteroReader(db_path=load_config().resolve_zotero_db_path()) as reader:
+                resolved = reader.resolve_attachment_file(attachment_key)
+            if not (resolved and resolved.stat().st_size > 0):
+                return None
+
+            if in_place:
+                return AttachmentDownloadResult(path=resolved, source="Local storage", errors=errors)
+
+            # Copy rather than hand back the library path: callers treat the
+            # returned file as a scratch copy and delete it, which on a linked
+            # file would destroy the user's original (#372).
+            shutil.copyfile(resolved, target_path)
+            return AttachmentDownloadResult(
+                path=target_path,
+                source="Local storage",
+                errors=errors,
+            )
+        except Exception as exc:
+            errors.append(f"Local storage: {exc}")
+            _cleanup_target()
+
+        return None
 
     def _try_dump(label: str, zot_client: zotero.Zotero | None) -> AttachmentDownloadResult | None:
         if zot_client is None:
@@ -583,6 +1370,10 @@ def download_attachment_file(
             _cleanup_target()
 
         return None
+
+    storage_result = _try_local_storage()
+    if storage_result:
+        return storage_result
 
     local_result = _try_dump("Local Zotero", local_client)
     if local_result:
@@ -614,19 +1405,18 @@ def download_attachment_file(
     return AttachmentDownloadResult(path=None, source=None, errors=errors)
 
 
-def convert_to_markdown(file_path: str | Path) -> str:
+def convert_to_markdown(file_path: str | Path, *, max_pages: int | None = None) -> str:
     """
-    Convert a file to markdown using markitdown library.
+    Convert a downloaded attachment to markdown.
 
     Args:
         file_path: Path to the file to convert.
+        max_pages: For PDFs, extract only the first N pages.
 
     Returns:
-        Markdown text.
+        Markdown text, or a human-readable error string on failure.
     """
-    try:
-        md = MarkItDown()
-        result = md.convert(str(file_path))
-        return result.text_content
-    except Exception as e:
-        return f"Error converting file to markdown: {str(e)}"
+    doc = extract_file(file_path, max_pages=max_pages)
+    if doc is None:
+        return f"Error converting file to markdown: {Path(file_path).name}"
+    return doc.text

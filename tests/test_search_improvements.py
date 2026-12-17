@@ -134,6 +134,35 @@ class TestSearchWithVariants:
         )
         assert len(result) == 1  # deduplicated
 
+    def test_failed_lookup_is_not_an_empty_result(self):
+        """A library that was never searched must not read as "no items"."""
+        zot = self._make_zot({})
+        zot.items = MagicMock(side_effect=ConnectionError("Zotero unreachable"))
+
+        with pytest.raises(ConnectionError):
+            search_module._search_with_variants(zot, "Brewer", "titleCreatorYear", 10)
+
+    def test_failure_behind_a_page_of_notes_is_not_an_empty_result(self):
+        """A full first page of notes, all dropped by the note filter, then a
+        failed next page: nothing real was found, so the failure must surface
+        (reported on #578)."""
+        notes = [{"key": f"N{i:07d}", "data": {"itemType": "note"}} for i in range(10)]
+        zot = self._make_zot({})
+        zot.items = MagicMock(side_effect=[notes, ConnectionError("dropped")])
+
+        with pytest.raises(ConnectionError):
+            search_module._search_with_variants(zot, "Brewer", "titleCreatorYear", 10)
+
+    def test_a_failed_variant_keeps_what_the_others_found(self):
+        item = {"key": "D1", "data": {"title": "Paper D"}}
+        zot = self._make_zot({})
+        zot.items = MagicMock(side_effect=[[item], ConnectionError("dropped")])
+
+        result = search_module._search_with_variants(
+            zot, "Cladder-Micus", "titleCreatorYear", 10
+        )
+        assert [i["key"] for i in result] == ["D1"]
+
     def test_forwards_item_type_and_tag(self):
         zot = MagicMock()
         captured = {}
@@ -151,6 +180,211 @@ class TestSearchWithVariants:
 
         assert captured["itemType"] == "-note"
         assert captured["tag"] == ["research"]
+
+    def test_titlecreatoryear_excludes_note_content_matches(self):
+        # Zotero's own server-side quicksearch matches a standalone note's
+        # *content* in titleCreatorYear mode (notes have no title/creator/
+        # year field) — that contradicts the #167 SQL backend, which never
+        # matches note content there. _search_with_variants must filter
+        # these out so both backends agree (see _exclude_note_content_matches).
+        paper = {"key": "P1", "data": {"itemType": "journalArticle", "title": "Paper"}}
+        note = {"key": "N1", "data": {"itemType": "note", "note": "mentions Paper"}}
+        zot = self._make_zot({"Paper": [paper, note]})
+
+        result = search_module._search_with_variants(
+            zot, "Paper", "titleCreatorYear", 10
+        )
+
+        keys = {item["key"] for item in result}
+        assert keys == {"P1"}
+
+    def test_everything_mode_still_includes_notes(self):
+        # 'everything' mode is content search by design — must stay untouched.
+        note = {"key": "N1", "data": {"itemType": "note", "note": "mentions Paper"}}
+        zot = self._make_zot({"Paper": [note]})
+
+        result = search_module._search_with_variants(
+            zot, "Paper", "everything", 10
+        )
+
+        assert {item["key"] for item in result} == {"N1"}
+
+    def test_titlecreatoryear_pages_past_note_crowding(self):
+        # In titleCreatorYear mode the server matches a note's content in
+        # place of the title it lacks, so a full /items page of notes spends
+        # the whole limit budget on items the note filter drops (#542). The
+        # search must keep paging (start += limit) until enough surviving
+        # items have arrived or a page comes back short.
+        limit = 5
+        notes = [{"key": f"N{i}", "data": {"itemType": "note", "note": "Paper"}}
+                 for i in range(limit)]
+        papers = [{"key": f"P{i}", "data": {"itemType": "journalArticle", "title": "Paper"}}
+                  for i in range(limit)]
+        zot = MagicMock()
+        starts = []
+
+        def fake_add_params(**kw):
+            starts.append(kw.get("start", 0))
+
+        zot.add_parameters = fake_add_params
+        zot.items = lambda: list(notes) if starts[-1] == 0 else list(papers)
+
+        result = search_module._search_with_variants(zot, "Paper", "titleCreatorYear", limit)
+
+        # Page 1 was a full page of notes and filled nothing, so page 2 was
+        # fetched; its papers filled the budget, so there was no page 3.
+        assert starts == [0, limit]
+        assert [item["key"] for item in result] == [f"P{i}" for i in range(limit)]
+
+    def test_everything_mode_does_not_page(self):
+        # 'everything' treats child-note content as a legitimate match, so
+        # nothing is dropped after fetching and a full first page is the
+        # whole answer — exactly one request, as before #542.
+        limit = 5
+        notes = [{"key": f"N{i}", "data": {"itemType": "note", "note": "Paper"}}
+                 for i in range(limit)]
+        zot = MagicMock()
+        zot.add_parameters = MagicMock()
+        zot.items = MagicMock(return_value=list(notes))
+
+        result = search_module._search_with_variants(zot, "Paper", "everything", limit)
+
+        assert zot.items.call_count == 1
+        assert [item["key"] for item in result] == [f"N{i}" for i in range(limit)]
+
+    @staticmethod
+    def _fulltext_zot(requests):
+        """A Zotero whose only match for 'backpropagation' is inside a PDF.
+
+        Like the Web and local APIs, an 'everything' search answers a
+        full-text match with the attachment whose indexed text matched, not
+        with its parent item.
+        """
+        book = {"key": "BOOK0001", "data": {"itemType": "book", "title": "Deep Learning"}}
+        pdf = {"key": "ATTA0001", "data": {"itemType": "attachment", "parentItem": "BOOK0001"}}
+        zot = MagicMock()
+
+        def fake_add_params(**kw):
+            requests.append(kw)
+
+        def fake_items():
+            kw = requests[-1]
+            if "itemKey" in kw:
+                return [book] if "BOOK0001" in kw["itemKey"].split(",") else []
+            if kw.get("qmode") == "everything" and kw.get("itemType") == "attachment":
+                return [pdf]
+            return []
+
+        zot.add_parameters = fake_add_params
+        zot.items = fake_items
+        return zot
+
+    def test_everything_mode_returns_the_parent_of_a_fulltext_hit(self):
+        # The default itemType '-attachment' filters out the attachment that
+        # carries a full-text match, so without mapping it to its parent an
+        # 'everything' search never found a word inside a PDF.
+        requests = []
+        zot = self._fulltext_zot(requests)
+
+        result = search_module._search_with_variants(zot, "backpropagation", "everything", 10)
+
+        assert [item["key"] for item in result] == ["BOOK0001"]
+
+    def test_fulltext_parents_keep_the_callers_filters(self):
+        requests = []
+        zot = self._fulltext_zot(requests)
+
+        search_module._search_with_variants(
+            zot, "backpropagation", "everything", 10, item_type="book", tag=["ml"]
+        )
+
+        parent_fetch = next(kw for kw in requests if "itemKey" in kw)
+        assert parent_fetch["itemType"] == "book"
+        assert parent_fetch["tag"] == ["ml"]
+
+    def test_titlecreatoryear_does_not_search_fulltext_hits(self):
+        requests = []
+        zot = self._fulltext_zot(requests)
+
+        result = search_module._search_with_variants(zot, "backpropagation", "titleCreatorYear", 10)
+
+        assert result == []
+        assert [kw["itemType"] for kw in requests] == ["-attachment"]
+
+
+class TestSearchItemsCollectionKeyExcludesNotes:
+    """search_items's collection_key path bypasses _search_with_variants
+    entirely (queries zot.collection_items directly) — same
+    _exclude_note_content_matches fix must be wired in there too."""
+
+    def test_titlecreatoryear_excludes_note_content_matches(self, monkeypatch):
+        from zotero_mcp import server
+
+        paper = {"key": "P1", "data": {"itemType": "journalArticle", "title": "Paper"}}
+        note = {"key": "N1", "data": {"itemType": "note", "note": "mentions Paper"}}
+        fake_zot = MagicMock()
+        fake_zot.collection = MagicMock(return_value={"key": "COLL0001"})
+        fake_zot.collection_items = MagicMock(return_value=[paper, note])
+        monkeypatch.setattr(search_module._client, "get_zotero_client", lambda: fake_zot)
+
+        result = server.search_items(
+            query="Paper", qmode="titleCreatorYear", collection_key="COLL0001",
+            ctx=DummyContext(),
+        )
+
+        assert "P1" in result
+        assert "N1" not in result
+
+    def test_collection_search_pages_past_note_crowding(self, monkeypatch):
+        # The collection path has the same budget problem: child notes that
+        # the note filter drops must not spend max_items. _paginate counts
+        # only surviving items toward the cap and keeps paging, so a first
+        # page full of notes is not treated as exhaustion (#542).
+        from zotero_mcp import server
+
+        notes = [{"key": f"N{i}", "data": {"itemType": "note", "note": "Paper"}}
+                 for i in range(100)]
+        papers = [{"key": f"P{i}", "data": {"itemType": "journalArticle", "title": "Paper"}}
+                  for i in range(3)]
+        fake_zot = MagicMock()
+        fake_zot.collection = MagicMock(return_value={"key": "COLL0001"})
+
+        def fake_collection_items(key, start=0, limit=100, **kwargs):
+            return list(notes) if start == 0 else list(papers)
+
+        fake_zot.collection_items = fake_collection_items
+        monkeypatch.setattr(search_module._client, "get_zotero_client", lambda: fake_zot)
+
+        result = server.search_items(
+            query="Paper", qmode="titleCreatorYear", collection_key="COLL0001",
+            limit=3, ctx=DummyContext(),
+        )
+
+        assert "P0" in result
+        assert "N0" not in result
+
+    def test_collection_everything_mode_keeps_notes_in_budget(self, monkeypatch):
+        # 'everything' searches child-note content legitimately, so the
+        # collection path must keep returning notes and count them toward
+        # max_items like any other item.
+        from zotero_mcp import server
+
+        paper = {"key": "P1", "data": {"itemType": "journalArticle", "title": "Paper"}}
+        note = {"key": "N1", "data": {"itemType": "note", "note": "mentions Paper"}}
+        fake_zot = MagicMock()
+        fake_zot.collection = MagicMock(return_value={"key": "COLL0001"})
+        fake_zot.collection_items = MagicMock(return_value=[paper, note])
+        monkeypatch.setattr(search_module._client, "get_zotero_client", lambda: fake_zot)
+
+        result = server.search_items(
+            query="Paper",
+            qmode="everything",
+            collection_key="COLL0001",
+            ctx=DummyContext(),
+        )
+
+        assert "N1" in result
+        fake_zot.collection_items.assert_called_once()
 
 
 # ---------------------------------------------------------------------------
@@ -500,3 +734,100 @@ class TestCascadeTimeout:
 
         # Should return "no items found" without trying all strategies
         assert "No items found" in result
+
+
+# ---------------------------------------------------------------------------
+# search_by_tag scope legibility (#418)
+# ---------------------------------------------------------------------------
+
+def _tagged(key):
+    return {"key": key, "data": {"key": key, "itemType": "journalArticle",
+                                 "title": f"Item {key}", "creators": [], "tags": [],
+                                 "collections": ["OTHERCOL"]}}
+
+
+class _ScopeZotero:
+    """Collection is empty for the tag; the library is not."""
+
+    def __init__(self, library_hits):
+        self._library_hits = library_hits
+
+    def collection(self, key):
+        return {"key": key, "data": {"name": "Literature Review"}}
+
+    def collection_items(self, key, **kwargs):
+        return []
+
+    def add_parameters(self, **kwargs):
+        pass
+
+    def items(self, **kwargs):
+        return self._library_hits
+
+
+def test_empty_scoped_tag_search_names_the_collection(monkeypatch):
+    """The bare "no items found" read as "this tag matches nothing anywhere",
+    which invites a retry without collection_key whose library-wide results
+    look scoped."""
+    from zotero_mcp import server
+    monkeypatch.setattr("zotero_mcp.client.get_zotero_client",
+                        lambda: _ScopeZotero([_tagged("KYYQ2HSY")]))
+
+    result = server.search_by_tag(tag=["didn't use"], collection_key="MSYFGVKG",
+                                  limit=6, ctx=DummyContext())
+
+    assert "MSYFGVKG" in result
+    assert "collection was searched" in result
+    assert "without collection_key searches the whole library" in result
+
+
+def test_unscoped_tag_search_says_it_is_unscoped(monkeypatch):
+    """A library-wide result must not be mistakable for a scoped one."""
+    from zotero_mcp import server
+    hits = [_tagged(k) for k in ("KYYQ2HSY", "YLVWDV8K", "JVB8MG2B")]
+    monkeypatch.setattr("zotero_mcp.client.get_zotero_client",
+                        lambda: _ScopeZotero(hits))
+
+    result = server.search_by_tag(tag=["didn't use"], limit=6, ctx=DummyContext())
+
+    assert "entire library" in result
+    assert "no collection scope applied" in result
+    assert "in Collection" not in result
+
+
+def test_scoped_hits_still_name_the_collection(monkeypatch):
+    from zotero_mcp import server
+
+    class Scoped(_ScopeZotero):
+        def collection_items(self, key, **kwargs):
+            return [_tagged("INSCOPE1")]
+
+    monkeypatch.setattr("zotero_mcp.client.get_zotero_client", lambda: Scoped([]))
+    result = server.search_by_tag(tag=["t"], collection_key="MSYFGVKG",
+                                  limit=6, ctx=DummyContext())
+    assert "in Collection MSYFGVKG" in result
+    assert "entire library" not in result
+
+
+def test_search_items_without_query_lists_by_tag(monkeypatch):
+    """0.16 folded zotero_search_by_tag into zotero_search_items: a tag with no
+    query answers exactly as the old tool did, scope wording included."""
+    from zotero_mcp import server
+    hits = [_tagged(k) for k in ("KYYQ2HSY", "YLVWDV8K")]
+    monkeypatch.setattr("zotero_mcp.client.get_zotero_client",
+                        lambda: _ScopeZotero(hits))
+
+    merged = server.search_items(tag=["didn't use"], limit=6, ctx=DummyContext())
+    old = server.search_by_tag(tag=["didn't use"], limit=6, ctx=DummyContext())
+
+    assert merged == old
+    assert "entire library" in merged
+
+
+def test_search_items_needs_a_query_or_a_tag():
+    from zotero_mcp import server
+    result = server.search_items(query="  ", ctx=DummyContext())
+    assert "Search query cannot be empty" in result
+    assert "tag" in result
+    result = server.search_items(tag=["t"], search_all_libraries=True, ctx=DummyContext())
+    assert "needs a query" in result

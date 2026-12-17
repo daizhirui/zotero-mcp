@@ -1,6 +1,6 @@
 """Tests for zotero_delete_item — Trash wrapper for any item type (#227).
 
-zotero_delete_note handles notes; the Zotero Web API supports trashing any
+zotero_manage_note(action='delete') handles notes; the Zotero Web API supports trashing any
 item type via PATCH {"deleted": 1}. This test file covers the generic
 delete_item tool that wraps that mechanism for books, journalArticles,
 webpages, attachments, and so on.
@@ -33,7 +33,6 @@ class _FakeZoteroForDelete:
     def __init__(self, items, patch_status=204):
         self._items = items
         self.endpoint = "https://api.zotero.org"
-        self.default_headers = lambda: {"Authorization": "Bearer test-key"}
         self.library_type = "users"
         self.library_id = "12345"
         self.client = _FakeHttpxClient(status_code=patch_status)
@@ -106,7 +105,7 @@ class TestDeleteItemSuccess:
 
 class TestDeleteItemNotesSafety:
     def test_refuses_note_by_default(self, monkeypatch):
-        """Notes are redirected to zotero_delete_note for explicitness."""
+        """Notes are redirected to zotero_manage_note(action='delete') for explicitness."""
         fake = _FakeZoteroForDelete({"NOTE0001": _note_item()})
         monkeypatch.setattr("zotero_mcp.tools._helpers._get_write_client",
                             lambda ctx: (fake, fake))
@@ -114,7 +113,7 @@ class TestDeleteItemNotesSafety:
         result = server.delete_item(item_key="NOTE0001", ctx=DummyContext())
 
         assert "is a note" in result
-        assert "zotero_delete_note" in result
+        assert "zotero_manage_note(action='delete')" in result
         assert fake.client.calls == []
 
     def test_allow_note_override(self, monkeypatch):
@@ -187,5 +186,3 @@ class TestDeleteItemPatchShape:
         server.delete_item(item_key="BOOK0001", ctx=DummyContext())
 
         assert fake.client.calls[0]["headers"]["If-Unmodified-Since-Version"] == "99"
-        # pyzotero 1.15+ adds auth per request, so a raw PATCH must send it itself
-        assert fake.client.calls[0]["headers"]["Authorization"] == "Bearer test-key"

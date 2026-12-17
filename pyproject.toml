@@ -8,44 +8,85 @@ dynamic = ["version"]
 authors = [
   { name = "54yyyu", email = "54yyyu@github.com" },
 ]
-description = "A Model Context Protocol server for Zotero"
-keywords = ["zotero", "mcp", "model-context-protocol", "cli", "research", "citations", "bibliography"]
-license = {text = "MIT"}
+description = "Zotero MCP server and CLI: chat with your Zotero research library in Claude, ChatGPT, Cursor, Codex and other AI agents"
+keywords = ["zotero", "mcp", "model-context-protocol", "cli", "research", "citations", "bibliography", "mcp-server", "claude", "chatgpt", "ai-agent", "semantic-search", "pdf", "zotero-plugin"]
+license = "MIT AND AGPL-3.0-or-later"
+license-files = ["LICENSE", "plugin/LICENSE"]
 readme = "README.md"
 requires-python = ">=3.10"
 classifiers = [
     "Programming Language :: Python :: 3",
-    "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
 ]
 dependencies = [
-    # pyzotero 1.15+ runs on httpx2, and client.py passes it an httpx2.Client.
+    # 1.14.0 for local API write support: authorize_local(), the
+    # server_id/local_api_key constructor args, and the Zotero._write()
+    # dispatcher that attaches the headers a local write requires.
+    #
+    # 1.13.5 retries a rate-limited read internally and raises
+    # TooManyRetriesError once the backoff is exhausted (upstream
+    # urschrei/pyzotero#352). Below it, every read method hands the HTTP 429
+    # error body back as bytes, which callers read as data — dedup searches
+    # most damagingly, where it looks like "no match" and duplicates the item.
+    # _helpers.find_existing_items relies on that exception, so this floor is
+    # load-bearing, not just preferred. (1.13.3 is also required, for sending
+    # Path(filename).name as the stored-file filename — upstream #341, without
+    # which every attach pays for the two-step fallback in _attach_and_verify.)
     "pyzotero>=1.16.0",
-    "httpx2>=2.0",
-    "mcp>=1.2.0",
     "python-dotenv>=1.0.0",
-    "markitdown[pdf]",
+    # PDF text extraction. Rust with prebuilt abi3 wheels for every platform
+    # we support and no Python dependencies of its own. Pinned exactly: the
+    # extraction output is user-visible and changes between minor releases.
+    # A bump also means the version and hashes in flake.nix.
+    "pdf-inspector==1.27.1",
+    # HTML snapshots only.
+    "markdownify>=1.2",
+    # Markdown note text to Zotero note HTML (note_html.py). Already installed
+    # with fastmcp (through rich); declared because we import it.
+    "markdown-it-py>=2.2",
     "pydantic>=2.0.0",
     "requests>=2.28.0",
-    "fastmcp>=2.14.0",
+    # Majors 2.14+, 3 and 4 are supported, and CI runs 3 and 4. A fresh
+    # install resolves 4, which targets the stateless 2026-07-28 MCP revision,
+    # drops ctx.sample/list_roots/elicit (not used here) and swaps httpx for
+    # httpx2. <5 because the next major is untested.
+    "fastmcp>=2.14.0,<5",
+    # The client we hand the local Zotero API is built from whichever HTTP
+    # library the installed pyzotero is built against — httpx2 on >=1.15,
+    # httpx below it — because pyzotero only recognises errors from its own
+    # (#512). client.py still imports httpx directly, as the fallback for a
+    # pyzotero whose HTTP library can't be identified, and so that the
+    # dependency is declared rather than arriving transitively through
+    # fastmcp (which itself replaces it with httpx2 in v4).
+    "httpx>=0.27",
     "unidecode>=1.3.0",
-    "bibtexparser>=1.4,<2",
+    # Both majors: pyzotero requires 1.x up to 1.16 and >=2.1 from 1.17, and
+    # the resolver has to be free to follow it (citation_import.parse_bibtex
+    # speaks both APIs).
+    "bibtexparser>=1.4,<3",
+    # updater.py reads the uv tool receipt (TOML); tomllib is stdlib from 3.11.
+    "tomli>=2.0.1; python_version < '3.11'",
 ]
 
 [project.optional-dependencies]
 semantic = [
     # >=1.0.0 for chromadb.utils.embedding_functions.register_embedding_function,
     # used to register the custom OpenAI/Gemini/HF embedding functions (#315).
-    "chromadb>=1.0.0",
+    # >=1.0.2 because the item-keyed index sends None metadata values (they clear
+    # a key on upsert), which 1.0.0 and 1.0.1 reject in validate_metadata (#826).
+    "chromadb>=1.0.2",
     "sentence-transformers>=2.2.0",
     "openai>=1.30.0",
     "google-genai>=0.7.0",
     "tiktoken>=0.7.0",
+    # The index reads the text of every PDF. pdf-inspector 1.x leaves scanned
+    # pages with an OCR layer blank, and only PyMuPDF reads that layer back
+    # (extract.py, _recover_pages); without it such a scan is indexed empty.
+    "pymupdf>=1.24.2",
 ]
 pdf = [
     # >=1.24.2 for Page.cluster_drawings (vector figure detection in zotero_get_page_layout)
     "pymupdf>=1.24.2",
-    "ebooklib>=0.18",
 ]
 scite = [
     "requests>=2.28.0",
@@ -53,11 +94,20 @@ scite = [
 all = [
     "zotero-mcp-server[semantic,pdf,scite]",
 ]
-dev = [
-    "zotero-mcp-server[all]",
+# What the test suite needs, and what CI installs: the test tools and the
+# optional packages the tests exercise. sentence-transformers (torch) and
+# google-genai are left out; the tests that need them skip.
+test = [
     "pytest>=7.0.0",
     "pytest-asyncio>=0.21",
     "pytest-timeout>=2.0.0",
+    "chromadb>=1.0.2",
+    "tiktoken>=0.7.0",
+    "openai>=1.30.0",
+    "pymupdf>=1.24.2",
+]
+dev = [
+    "zotero-mcp-server[all,test]",
     "ruff>=0.9.0",
 ]
 
@@ -70,10 +120,23 @@ dev = [
 [project.scripts]
 zotero-cli = "zotero_mcp.cli_standalone:main"
 zotero-mcp = "zotero_mcp.cli:main"
+# Alias matching the PyPI distribution name, so `uvx zotero-mcp-server serve` works
+# without --from. MCP Registry clients derive the command from the package identifier.
+zotero-mcp-server = "zotero_mcp.cli:main"
 
 
 [tool.hatch.version]
 path = "src/zotero_mcp/_version.py"
+
+# The Zotero Agent plugin is built from plugin/ at release time and not committed, so
+# it is gitignored; artifacts overrides that. At the top level so the sdist carries it
+# too, since `python -m build` makes the wheel from the sdist.
+[tool.hatch.build]
+artifacts = ["src/zotero_mcp/chat_plugin/zotero-agent.xpi"]
+
+# hatchling reads only the top-level .gitignore, so the ignores in plugin/ (and plugin/preview/) are repeated here.
+[tool.hatch.build.targets.sdist]
+exclude = ["site", "plugin/node_modules", "plugin/dist", "plugin/.dev*", "plugin/preview/shots", "plugin/**/*.xpi"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/zotero_mcp"]

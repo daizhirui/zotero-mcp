@@ -125,6 +125,7 @@ class ChunkingFakeChroma:
         self.upserted_docs = []
         self.upserted_metas = []
         self.deleted_parents = []
+        self.pruned = []
         self.embedding_max_tokens = 8000
         self._existing = set(existing or [])
 
@@ -133,6 +134,9 @@ class ChunkingFakeChroma:
 
     def delete_item_chunks(self, item_key):
         self.deleted_parents.append(item_key)
+
+    def prune_item_chunks(self, item_key, keep):
+        self.pruned.append((item_key, keep))
 
     def upsert_documents(self, documents, metadatas, ids):
         self.upserted_docs.extend(documents)
@@ -158,32 +162,26 @@ def _chunking_search(monkeypatch, config=None, existing=None):
 
 
 def _long_item(key="ITEM0001"):
+    """A file with a long text: passages come from attachments only (#826)."""
     body = "Mindfulness reduces relapse. " * 60
-    return {
-        "key": key,
-        "data": {
-            "title": "Mindfulness Paper",
-            "itemType": "journalArticle",
-            "abstractNote": "An abstract.",
-            "creators": [],
-            "fulltext": body,
-        },
-    }
+    return semantic_search._attachment_unit(key, body, file_stamp="1:1", group_id=0)
 
 
 def test_chunking_emits_multiple_passage_ids(monkeypatch):
     s = _chunking_search(monkeypatch)
     stats = s._process_item_batch([_long_item("ITEM0001")], force_rebuild=True)
 
-    # One *item* processed, but many chunk ids upserted.
+    # One *item* processed: its article record, then many chunk ids.
     assert stats["processed"] == 1
-    assert len(s.chroma_client.upserted_ids) > 1
-    assert all(cid.startswith("ITEM0001#") for cid in s.chroma_client.upserted_ids)
+    article, *passages = s.chroma_client.upserted_ids
+    assert article == "ITEM0001"
+    assert len(passages) > 1
+    assert all(cid.startswith("ITEM0001#") for cid in passages)
     # Each chunk carries passage provenance in its metadata.
-    meta0 = s.chroma_client.upserted_metas[0]
-    assert meta0["parent_item_key"] == "ITEM0001"
+    meta0 = s.chroma_client.upserted_metas[1]
+    assert meta0["item_key"] == "ITEM0001"
     assert meta0["chunk_index"] == 0
-    assert meta0["n_chunks"] == len(s.chroma_client.upserted_ids)
+    assert meta0["n_chunks"] == len(passages)
     assert "char_start" in meta0 and "char_end" in meta0
 
 
@@ -193,8 +191,26 @@ def test_chunking_added_vs_updated_is_item_granular(monkeypatch):
     stats = s._process_item_batch([_long_item("ITEM0001")], force_rebuild=False)
     assert stats["updated"] == 1
     assert stats["added"] == 0
-    # Stale chunks for the re-indexed item were cleared first.
-    assert "ITEM0001" in s.chroma_client.deleted_parents
+    # Stale chunks beyond the new passage count were pruned after the write.
+    n = len([cid for cid in s.chroma_client.upserted_ids if "#" in cid])
+    assert s.chroma_client.pruned == [("ITEM0001", n)]
+
+
+class FailingUpsertChunkingChroma(ChunkingFakeChroma):
+    def upsert_documents(self, documents, metadatas, ids):
+        raise RuntimeError("embedding provider unavailable")
+
+
+def test_failed_reindex_keeps_existing_passages(monkeypatch):
+    # #610: a failed embed must not have deleted the item's old passages.
+    monkeypatch.setattr(semantic_search, "get_zotero_client", lambda: object())
+    s = _chunking_search(monkeypatch)
+    s.chroma_client = FailingUpsertChunkingChroma(existing={"ITEM0001#0"})
+    failed = []
+    stats = s._process_item_batch([_long_item("ITEM0001")], False, failed)
+    assert stats["errors"] > 0 and failed
+    assert s.chroma_client.deleted_parents == []
+    assert s.chroma_client.pruned == []
 
 
 def test_default_path_still_item_level(monkeypatch):
@@ -216,12 +232,53 @@ def test_chunking_config_loaded_from_file(monkeypatch, tmp_path):
     assert s._chunking_config["chunk_size"] == 256
 
 
+def _fit_search(monkeypatch, max_tokens, chars_per_token=None, **config):
+    s = _chunking_search(monkeypatch, {"chunk_size": 1500, "overlap": 200, **config})
+    s.chroma_client.embedding_max_tokens = max_tokens
+    if chars_per_token:
+        s.chroma_client.embedding_function = type("EF", (), {"chars_per_token": chars_per_token})()
+    return s
+
+
+def test_chunk_size_shrinks_to_fit_small_model(monkeypatch, caplog):
+    s = _fit_search(monkeypatch, 256)  # default chroma EF: no chars_per_token, falls back to 4
+    with caplog.at_level("INFO", logger="zotero_mcp.semantic_search"):
+        assert s._effective_chunk_size() == int(256 * 4 * 0.85)
+        s._effective_chunk_size()
+    assert sum("chunk_size reduced" in r.message for r in caplog.records) == 1
+
+
+def test_chunk_size_uses_embedding_function_chars_per_token(monkeypatch):
+    s = _fit_search(monkeypatch, 256, chars_per_token=3)
+    assert s._effective_chunk_size() == int(256 * 3 * 0.85)
+
+
+def test_chunk_size_unchanged_when_model_limit_fits(monkeypatch, caplog):
+    s = _fit_search(monkeypatch, 8000)
+    with caplog.at_level("INFO", logger="zotero_mcp.semantic_search"):
+        assert s._effective_chunk_size() == 1500
+    assert not caplog.records
+
+
+def test_passages_fit_small_model(monkeypatch):
+    s = _fit_search(monkeypatch, 256, max_chunks_per_item=100)
+    s._process_item_batch([_long_item("ITEM0001")], force_rebuild=True)
+    client = s.chroma_client
+    docs = [doc for doc, cid in zip(client.upserted_docs, client.upserted_ids) if "#" in cid]
+    assert len(docs) > 1
+    assert max(len(d) for d in docs) <= int(256 * 4 * 0.85)
+
+
 # ---------------------------------------------------------------------------
 # Chunk grouping in enrichment
 # ---------------------------------------------------------------------------
 
 
 class _ZotItemStub:
+    def items(self, itemKey="", start=0, limit=100, **kw):
+        found = [self.item(k) for k in itemKey.split(",")]
+        return found[start : start + limit]
+
     def item(self, key):
         return {"key": key, "data": {"title": f"Title {key}"}}
 

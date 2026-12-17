@@ -1,8 +1,13 @@
 """Unit tests for zotero_mcp.citation_import (parse + converters)."""
 
+import json
+from pathlib import Path
+
 import pytest
 
 from zotero_mcp.citation_import import (
+    CSL_TYPE_MAP,
+    _csl_text,
     _format_bibtex_date,
     _format_csl_date,
     _parse_bibtex_author_list,
@@ -12,6 +17,33 @@ from zotero_mcp.citation_import import (
     merge_tags,
     parse_bibtex,
 )
+from zotero_mcp.schema import valid_fields
+
+FIXTURES = Path(__file__).parent / "fixtures"
+
+
+def load_fixture(name: str) -> dict:
+    return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
+
+
+def schema_template(item_type: str) -> dict:
+    """A template with every field Zotero says the type has.
+
+    ``make_template`` below is hand-written and covers only the fields its
+    own tests assert on, which is exactly how a dropped field can pass
+    unnoticed: ``_set_if_in_template`` writes a field only when the template
+    already carries it. The fixture tests build from the bundled Zotero
+    schema instead, so a value the converter maps to a real field cannot go
+    missing just because this file forgot to list it.
+    """
+    return {
+        "itemType": item_type,
+        **{f: "" for f in valid_fields(item_type)},
+        "creators": [],
+        "tags": [],
+        "collections": [],
+        "relations": {},
+    }
 
 # ---------------------------------------------------------------------------
 # Template fixture — mirrors the subset of Zotero's item_template() we need
@@ -165,6 +197,78 @@ class TestAuthorParsing:
         c = _parse_bibtex_author_list("Cher")
         assert c == [{"creatorType": "author", "name": "Cher"}]
 
+    @pytest.mark.parametrize("sep", [" and\n  ", "\nand ", " and\t", "  and  "])
+    def test_split_on_and_surrounded_by_any_whitespace(self, sep):
+        """Exported .bib files wrap long author lists, so ``and`` often sits
+        next to a newline; it must still separate the names."""
+        c = _parse_bibtex_author_list(f"Smith, John{sep}Doe, Jane")
+        assert c == [
+            {"creatorType": "author", "firstName": "John", "lastName": "Smith"},
+            {"creatorType": "author", "firstName": "Jane", "lastName": "Doe"},
+        ]
+
+    def test_wrapped_author_list_survives_full_import(self):
+        bib = (
+            "@article{k,\n"
+            "  author = {Smith, John and Doe, Jane and\n"
+            "            Roe, Richard},\n"
+            "  title = {T}, year = {2020}\n}"
+        )
+        item = bibtex_entry_to_zotero(parse_bibtex(bib)[0], make_template)
+        assert [(c.get("lastName"), c.get("firstName")) for c in item["creators"]] == [
+            ("Smith", "John"), ("Doe", "Jane"), ("Roe", "Richard"),
+        ]
+
+    @pytest.mark.parametrize("corporate", [
+        "Centers for Disease Control and Prevention",
+        "Johnson and Johnson",
+        "Department of Health and Human Services",
+    ])
+    def test_brace_protected_author_with_and_survives_full_import(self, corporate):
+        """A corporate name written ``{{Name}}`` stays one creator after
+        ``parse_bibtex``, which decodes the field values."""
+        bib = (
+            "@misc{k,\n"
+            f"  author = {{{{{corporate}}} and {{Doe, Jane}}}},\n"
+            "  title = {T}, year = {2020}\n}"
+        )
+        item = bibtex_entry_to_zotero(parse_bibtex(bib)[0], make_template)
+        assert item["creators"] == [
+            {"creatorType": "author", "name": corporate},
+            {"creatorType": "author", "firstName": "Jane", "lastName": "Doe"},
+        ]
+
+    @pytest.mark.parametrize("raw", [
+        "King, Jr., Martin Luther",  # BibTeX "von Last, Jr, First"
+        "King, Martin Luther, Jr.",  # "Last, First, Jr"
+    ])
+    def test_name_with_suffix_keeps_last_and_first(self, raw):
+        c = _parse_bibtex_author_list(raw)
+        assert c == [{"creatorType": "author", "firstName": "Martin Luther, Jr.", "lastName": "King"}]
+
+    @pytest.mark.parametrize("raw, last, first", [
+        ("Nabokov, Jr., V.", "Nabokov", "V., Jr."),  # the initial V. is not the suffix
+        ("Smith, III, V.", "Smith", "V., III"),
+        ("Smith, Jr., Iv", "Smith", "Iv, Jr."),
+    ])
+    def test_name_with_suffix_and_suffix_like_first_name(self, raw, last, first):
+        (c,) = _parse_bibtex_author_list(raw)
+        assert c == {"creatorType": "author", "firstName": first, "lastName": last}
+
+    def test_name_with_suffix_survives_full_import(self):
+        bib = "@book{k, author = {van Beethoven, Jr., Ludwig and Doe, Jane}, title = {T}, year = {2020}}"
+        item = bibtex_entry_to_zotero(parse_bibtex(bib)[0], make_template)
+        assert [(c["firstName"], c["lastName"]) for c in item["creators"]] == [
+            ("Ludwig, Jr.", "van Beethoven"), ("Jane", "Doe"),
+        ]
+
+    def test_accented_author_survives_full_import(self):
+        bib = r"@article{k, author = {M{\"u}ller, Hans and {\'E}mile Zola}, title = {T}, year = {2020}}"
+        item = bibtex_entry_to_zotero(parse_bibtex(bib)[0], make_template)
+        assert [(c["firstName"], c["lastName"]) for c in item["creators"]] == [
+            ("Hans", "Müller"), ("Émile", "Zola"),
+        ]
+
 
 # ---------------------------------------------------------------------------
 # Date parsing
@@ -200,6 +304,12 @@ class TestDateParsing:
 
     def test_csl_date_year_only(self):
         assert _format_csl_date({"date-parts": [[2020]]}) == "2020"
+
+    def test_csl_date_null_parts(self):
+        # Crossref sends [[null]] for a record with no date (10.22541/au.149693987.70506124)
+        assert _format_csl_date({"date-parts": [[None]]}) == ""
+        assert _format_csl_date({"date-parts": [[2020, None]]}) == "2020"
+        assert _format_csl_date({"date-parts": [[2020, 5, None]]}) == "2020-05"
 
 
 # ---------------------------------------------------------------------------
@@ -386,6 +496,157 @@ class TestCslJsonToZotero:
 
 
 # ---------------------------------------------------------------------------
+# Crossref CSL JSON — recorded provider responses
+#
+# Crossref's transform endpoint is the most common source of CSL JSON in
+# practice, and it differs from the spec in two ways that used to break the
+# converter outright: it keeps Crossref's own `type` vocabulary, and it sends
+# ISSN/ISBN as arrays. Every CSL fixture above is hand-written in spec form,
+# so none of them ever exercised either shape. See tests/fixtures/README.md.
+# ---------------------------------------------------------------------------
+
+class TestCrossrefCslTransform:
+    def test_journal_article_keeps_every_mapped_field(self):
+        csl = load_fixture("crossref_csl_journal_article.json")
+        # The two shapes under test, asserted so a refreshed fixture that lost
+        # them fails here rather than silently making the test vacuous.
+        assert csl["type"] == "journal-article"
+        assert csl["ISSN"] == ["0883-9026"]
+
+        item = csl_json_to_zotero(csl, schema_template)
+
+        assert item["itemType"] == "journalArticle"
+        assert item["publicationTitle"] == "Journal of Business Venturing"
+        assert item["volume"] == "35"
+        assert item["issue"] == "1"
+        assert item["pages"] == "105970"
+        assert item["ISSN"] == "0883-9026"
+        assert item["DOI"] == "10.1016/j.jbusvent.2019.105970"
+        assert item["date"] == "2020-01"
+        assert item["creators"][0] == {
+            "creatorType": "author",
+            "firstName": "Evan J.",
+            "lastName": "Douglas",
+        }
+
+    def test_book_chapter_keeps_every_mapped_field(self):
+        csl = load_fixture("crossref_csl_book_chapter.json")
+        assert csl["type"] == "book-chapter"
+        assert csl["ISBN"] == ["9781607320395"]
+
+        item = csl_json_to_zotero(csl, schema_template)
+
+        assert item["itemType"] == "bookSection"
+        assert item["bookTitle"] == "The Archaeology of Class War"
+        assert item["pages"] == "161-185"
+        assert item["ISBN"] == "9781607320395"
+        assert item["publisher"] == "University of Colorado Press"
+        assert item["DOI"] == "10.5876/9781607320395.c008"
+        assert [(c["creatorType"], c["lastName"]) for c in item["creators"]] == [
+            ("author", "Chicone"), ("editor", "Larkin"), ("editor", "McGuire"),
+        ]
+
+    @pytest.mark.parametrize("fixture", [
+        "crossref_csl_journal_article.json",
+        "crossref_csl_book_chapter.json",
+    ])
+    def test_converts_without_raising(self, fixture):
+        # Before the array coercion this raised AttributeError on .strip(),
+        # so no field assertion above was reachable at all.
+        assert csl_json_to_zotero(load_fixture(fixture), schema_template)
+
+
+class TestCrossrefTypeVocabulary:
+    """Crossref spells its types differently from the CSL spec.
+
+    An unmapped type is not merely mislabelled: it resolves to `document`,
+    whose template has no publicationTitle/volume/issue/pages, and
+    `_set_if_in_template` then drops those values without a word.
+    """
+
+    @pytest.mark.parametrize("csl_type,expected", [
+        ("journal-article", "journalArticle"),
+        ("proceedings-article", "conferencePaper"),
+        ("book-chapter", "bookSection"),
+        ("book-part", "bookSection"),
+        ("book-section", "bookSection"),
+        ("reference-entry", "dictionaryEntry"),
+        ("monograph", "book"),
+        ("edited-book", "book"),
+        ("reference-book", "book"),
+        ("report-component", "report"),
+        ("dissertation", "thesis"),
+        ("posted-content", "preprint"),
+        # Spelled the same in both vocabularies.
+        ("book", "book"),
+        ("report", "report"),
+    ])
+    def test_crossref_type_maps(self, csl_type, expected):
+        item = csl_json_to_zotero({"type": csl_type, "title": "t"}, schema_template)
+        assert item["itemType"] == expected
+
+    def test_spec_types_still_win_their_own_spelling(self):
+        # The aliases are additions, not replacements.
+        assert csl_json_to_zotero(
+            {"type": "article-journal", "title": "t"}, schema_template
+        )["itemType"] == "journalArticle"
+        assert csl_json_to_zotero(
+            {"type": "chapter", "title": "t"}, schema_template
+        )["itemType"] == "bookSection"
+
+    def test_journal_article_container_reaches_publication_title(self):
+        item = csl_json_to_zotero({
+            "type": "journal-article", "title": "t",
+            "container-title": "Nature", "volume": "42",
+            "issue": "7", "page": "1-10",
+        }, schema_template)
+        assert item["publicationTitle"] == "Nature"
+        assert (item["volume"], item["issue"], item["pages"]) == ("42", "7", "1-10")
+
+
+class TestCslTextCoercion:
+    def test_array_takes_first_element(self):
+        assert _csl_text(["0883-9026", "1873-2003"]) == "0883-9026"
+
+    def test_array_skips_empty_entries(self):
+        assert _csl_text(["", "   ", "real"]) == "real"
+
+    def test_empty_array_is_empty_string(self):
+        assert _csl_text([]) == ""
+
+    def test_none_is_empty_string(self):
+        assert _csl_text(None) == ""
+
+    def test_string_is_trimmed(self):
+        assert _csl_text("  padded  ") == "padded"
+
+    def test_number_becomes_string(self):
+        assert _csl_text(42) == "42"
+
+    def test_array_of_numbers(self):
+        assert _csl_text([42]) == "42"
+
+    def test_title_array_from_plain_works_endpoint(self):
+        # /works/{doi} — as opposed to its CSL transform — arrays title and
+        # container-title too.
+        item = csl_json_to_zotero({
+            "type": "journal-article",
+            "title": ["A Paper"],
+            "container-title": ["Journal of Things"],
+        }, schema_template)
+        assert item["title"] == "A Paper"
+        assert item["publicationTitle"] == "Journal of Things"
+
+    def test_numeric_volume_and_issue(self):
+        item = csl_json_to_zotero(
+            {"type": "article-journal", "title": "t", "volume": 35, "issue": 1},
+            schema_template,
+        )
+        assert item["volume"] == "35"
+        assert item["issue"] == "1"
+
+
+# ---------------------------------------------------------------------------
 # coerce_csl_json_input
 # ---------------------------------------------------------------------------
 
@@ -436,3 +697,222 @@ class TestMergeTags:
     def test_empty_inputs(self):
         assert merge_tags([], []) == []
         assert merge_tags(None, None) == []
+
+
+# ---------------------------------------------------------------------------
+# Container types (#465 follow-up)
+# ---------------------------------------------------------------------------
+
+class TestCrossrefContainerTypes:
+    """Publishers register ordinary articles under CrossRef's container
+    types. A "journal-issue" that carries a title, volume, issue and page
+    range is an article, and the "document" fallthrough has nowhere to put
+    any of those fields.
+
+    Found in a real library: DOI 10.13165/vpa-20-19-2-04 is an article its
+    publisher registered as `journal-issue`, filed as a `document` with the
+    journal name, volume, issue and pages all missing.
+    """
+
+    def test_journal_issue_is_an_article(self):
+        assert CSL_TYPE_MAP["journal-issue"] == "journalArticle"
+
+    def test_journal_volume_is_an_article(self):
+        assert CSL_TYPE_MAP["journal-volume"] == "journalArticle"
+
+    def test_native_zotero_types_are_used(self):
+        assert CSL_TYPE_MAP["dataset"] == "dataset"
+        assert CSL_TYPE_MAP["standard"] == "standard"
+
+    def test_book_container_spellings_agree(self):
+        for name in ("book-set", "book-series", "proceedings",
+                     "proceedings-series"):
+            assert CSL_TYPE_MAP[name] == "book"
+
+    def test_book_track_is_a_section(self):
+        assert CSL_TYPE_MAP["book-track"] == "bookSection"
+
+    def test_journal_issue_conversion_keeps_the_article_fields(self):
+        """The end-to-end point: the fields survive the conversion."""
+        csl = {
+            "type": "journal-issue",
+            "title": ["Determinants of Public Trust"],
+            "container-title": ["Public Policy and Administration"],
+            "volume": "19",
+            "issue": "2",
+            "page": "205-218",
+            "ISSN": ["2029-2872"],
+            "DOI": "10.13165/vpa-20-19-2-04",
+        }
+        item = csl_json_to_zotero(csl, make_template)
+        assert item["itemType"] == "journalArticle"
+        assert item["publicationTitle"] == "Public Policy and Administration"
+        assert item["volume"] == "19"
+        assert item["issue"] == "2"
+        assert item["pages"] == "205-218"
+
+
+# ---------------------------------------------------------------------------
+# Callers who pre-flattened ISSN to work around Defect 1
+# ---------------------------------------------------------------------------
+
+class TestPreFlattenedIssnCaller:
+    """A downstream caller hit Defect 1 independently and shipped a transform
+    that flattens ``ISSN`` from Crossref's array to a plain string before
+    calling. Their workaround must become a no-op here, not a conflict — and
+    it must not be able to hide a regression in the array handling.
+
+    The reason this needs pinning: on the unfixed code, flattening ISSN alone
+    made the *call* succeed while the item came out as a ``document`` with
+    publicationTitle, volume, issue and pages silently dropped, because
+    Defect 2 typed it. A caller's workaround turned a loud crash into quiet
+    data loss. Both spellings must now produce the identical, correct item.
+    """
+
+    def _entry(self, issn):
+        return {
+            "type": "journal-article",
+            "title": "Eight Simple Guidelines",
+            "container-title": "Organizational Research Methods",
+            "DOI": "10.1177/1094428121991907",
+            "volume": "25",
+            "issue": "1",
+            "page": "48-87",
+            "ISSN": issn,
+            "issued": {"date-parts": [[2022, 1]]},
+        }
+
+    def test_array_and_flattened_issn_agree(self):
+        as_sent = csl_json_to_zotero(self._entry(["1094-4281", "1552-7425"]),
+                                     make_template)
+        pre_flattened = csl_json_to_zotero(self._entry("1094-4281"),
+                                           make_template)
+        assert as_sent == pre_flattened
+
+    def test_both_keep_the_article_type_and_fields(self):
+        """The regression the caller's workaround was masking."""
+        for issn in (["1094-4281", "1552-7425"], "1094-4281"):
+            item = csl_json_to_zotero(self._entry(issn), make_template)
+            assert item["itemType"] == "journalArticle", (
+                "a flattened ISSN must not route the entry to 'document'"
+            )
+            assert item["publicationTitle"] == "Organizational Research Methods"
+            assert item["volume"] == "25"
+            assert item["pages"] == "48-87"
+            assert item["ISSN"] == "1094-4281"
+
+    def test_absent_id_is_not_required(self):
+        """Crossref's transform endpoint emits no ``id`` at all. Conversion
+        must not depend on one being injected."""
+        entry = self._entry(["1094-4281"])
+        assert "id" not in entry
+        item = csl_json_to_zotero(entry, make_template)
+        assert item["itemType"] == "journalArticle"
+        assert item["title"] == "Eight Simple Guidelines"
+
+
+# ---------------------------------------------------------------------------
+# Native PMID / PMCID fields (#692)
+# ---------------------------------------------------------------------------
+
+class TestNativePubmedIds:
+    """Zotero 7.1+ has native ``PMID`` and ``PMCID`` fields on journal
+    articles. Written to Extra instead, the identifier an item was imported
+    by cannot be searched as ``PMID is …``. Extra stays the fallback for a
+    schema (or item type) without the field."""
+
+    BIB = """
+    @article{k1,
+      title={T},
+      journal={J},
+      year={2020},
+      pmid={12345678},
+      pmcid={PMC7654321},
+    }
+    """
+
+    def test_bibtex_writes_native_fields(self):
+        item = bibtex_entry_to_zotero(parse_bibtex(self.BIB)[0], schema_template)
+        assert item["PMID"] == "12345678"
+        assert item["PMCID"] == "PMC7654321"
+        assert "PMID" not in item["extra"]
+        assert "PMCID" not in item["extra"]
+
+    def test_bibtex_falls_back_to_extra_without_the_field(self):
+        item = bibtex_entry_to_zotero(parse_bibtex(self.BIB)[0], make_template)
+        assert "PMID" not in item
+        assert "PMID: 12345678" in item["extra"]
+        assert "PMCID: PMC7654321" in item["extra"]
+
+    def _csl(self, **extra):
+        return {"type": "article-journal", "title": "T",
+                "PMID": "12345678", "PMCID": "PMC7654321", **extra}
+
+    def test_csl_writes_native_fields(self):
+        item = csl_json_to_zotero(self._csl(), schema_template)
+        assert item["PMID"] == "12345678"
+        assert item["PMCID"] == "PMC7654321"
+        assert "PMID" not in item["extra"]
+
+    def test_csl_falls_back_to_extra_without_the_field(self):
+        item = csl_json_to_zotero(self._csl(), make_template)
+        assert "PMID: 12345678" in item["extra"]
+        assert "PMCID: PMC7654321" in item["extra"]
+
+    def test_csl_numeric_pmid(self):
+        item = csl_json_to_zotero(self._csl(PMID=12345678), schema_template)
+        assert item["PMID"] == "12345678"
+
+    def test_csl_journal_abbreviation_and_catalog(self):
+        item = csl_json_to_zotero(
+            self._csl(**{"container-title-short": "Stat Med", "source": "PubMed"}),
+            schema_template,
+        )
+        assert item["journalAbbreviation"] == "Stat Med"
+        assert item["libraryCatalog"] == "PubMed"
+        assert "container-title-short" not in item["extra"]
+        assert "source:" not in item["extra"]
+
+    def test_abbreviation_kept_in_extra_when_type_lacks_field(self):
+        item = csl_json_to_zotero(
+            {"type": "chapter", "title": "T", "container-title-short": "Abbr"},
+            schema_template,
+        )
+        assert "journalAbbreviation" not in item
+        assert "container-title-short: Abbr" in item["extra"]
+
+    def test_crossref_fixture_maps_abbreviation(self):
+        item = csl_json_to_zotero(
+            load_fixture("crossref_csl_journal_article.json"), schema_template
+        )
+        assert item["journalAbbreviation"] == "Journal of Business Venturing"
+        assert item["libraryCatalog"] == "Crossref"
+
+
+class TestParseBibtexOnEitherParser:
+    """parse_bibtex runs on bibtexparser 1.x or 2.x, whichever pyzotero
+    brought in; what it returns must not depend on which."""
+
+    def test_accents_decode_and_a_url_is_left_alone(self):
+        entry, = parse_bibtex(
+            r'@Article{k, Author = {M{\"u}ller, J{\'o}hn}, '
+            r'url = {https://x.test/a_b?c=d&e=f}, pages = {1--10}, year = 2020}'
+        )
+        assert entry["entry_type"] == "article"
+        assert entry["citekey"] == "k"
+        assert entry["fields"]["author"] == "Müller, Jóhn"
+        assert entry["fields"]["url"] == "https://x.test/a_b?c=d&e=f"
+        assert entry["fields"]["pages"] == "1--10"
+        assert entry["fields"]["year"] == "2020"
+
+    def test_string_macros_resolve(self):
+        entry, = parse_bibtex('@string{j = "Journal of Tests"}\n@article{k, journal = j}')
+        assert entry["fields"]["journal"] == "Journal of Tests"
+
+    def test_entries_sharing_a_citekey_are_all_kept(self):
+        entries = parse_bibtex("@article{k, title={One}}\n@article{k, title={Two}}")
+        assert [e["fields"]["title"] for e in entries] == ["One", "Two"]
+
+    def test_a_broken_entry_does_not_take_the_next_one_with_it(self):
+        entries = parse_bibtex("@misc{bad, title = {Unclosed\n@book{ok, title={Fine}}")
+        assert [e["citekey"] for e in entries] == ["ok"]

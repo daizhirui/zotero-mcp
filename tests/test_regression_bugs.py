@@ -17,21 +17,12 @@ from zotero_mcp import server
 # ---------------------------------------------------------------------------
 
 class TestManageCollectionsPayloadShape:
-    """addto_collection receives a dict (not a list)."""
+    """The write receives the item dict (not a list wrapping it)."""
 
-    def test_addto_receives_dict_not_list(self, monkeypatch):
-        received = []
-
+    def test_write_receives_dict_not_list(self, monkeypatch):
         class FakeZotManage(FakeZotero):
             def item(self, key):
                 return {"key": key, "version": 1, "data": {"collections": []}}
-
-            def collection(self, key):
-                return {"key": key, "data": {"name": "Test Collection", "deleted": False}}
-
-            def addto_collection(self, coll_key, payload, **kw):
-                received.append(payload)
-                return _FakeResponse(204)
 
         fake = FakeZotManage()
         fake._collections = [
@@ -44,12 +35,11 @@ class TestManageCollectionsPayloadShape:
             item_keys=["ITEM01"], add_to=["COL00001"], ctx=ctx
         )
 
-        assert len(received) == 1
+        assert len(fake.updated) == 1
         # Must be a dict, NOT a list wrapping a dict
-        assert isinstance(received[0], dict), (
-            f"addto_collection received {type(received[0])}, expected dict"
-        )
-        assert received[0]["key"] == "ITEM01"
+        assert isinstance(fake.updated[0], dict)
+        assert fake.updated[0]["key"] == "ITEM01"
+        assert fake.updated[0]["data"]["collections"] == ["COL00001"]
 
 
 # ---------------------------------------------------------------------------
@@ -76,7 +66,6 @@ class TestMergeTrashMethod:
                 self.update_calls = []
                 self.client = _FakeHttpClient()
                 self.endpoint = "https://api.zotero.org"
-                self.default_headers = lambda: {"Authorization": "Bearer test-key"}
                 self.library_type = "users"
                 self.library_id = "12345"
 
@@ -165,16 +154,15 @@ class TestFindDuplicatesNoPicle:
 
 # ---------------------------------------------------------------------------
 # Bug 4: PDF outline tried to import _get_storage_dir as standalone function
-# and used a broken local mode path. Now uses zot.dump() for all modes.
+# and used a broken local mode path. It now downloads through
+# client.download_attachment_file (local -> WebDAV -> web), which dumps via
+# the client rather than reading a storage path directly (#372).
 # ---------------------------------------------------------------------------
 
 class TestPdfOutlineDownloadMethod:
-    """PDF outline always uses zot.dump(), not direct file path access."""
+    """PDF outline downloads the attachment, never touches a storage path."""
 
     def test_dump_called_not_direct_path(self, monkeypatch):
-        import sys
-        import types
-
         dump_called = []
 
         class FakeZotDump(FakeZotero):
@@ -201,16 +189,14 @@ class TestPdfOutlineDownloadMethod:
         monkeypatch.setattr("zotero_mcp.client.get_zotero_client", lambda: fake)
         monkeypatch.setattr("zotero_mcp.utils.is_local_mode", lambda: True)
 
-        # Mock fitz
-        class FakeDoc:
-            def get_toc(self):
-                return [[1, "Intro", 1]]
-            def close(self):
-                pass
+        # The TOC is read out-of-process since #372; stub the outcome.
+        from zotero_mcp.tools import write as write_tools
 
-        fake_fitz = types.ModuleType("fitz")
-        fake_fitz.open = lambda *a, **kw: FakeDoc()
-        monkeypatch.setitem(sys.modules, "fitz", fake_fitz)
+        monkeypatch.setattr(
+            write_tools,
+            "_extract_pdf_toc",
+            lambda *a, **kw: write_tools.TocOutcome("ok", [[1, "Intro", 1]]),
+        )
 
         ctx = DummyContext()
         result = server.get_pdf_outline(item_key="PARENT01", ctx=ctx)
@@ -233,3 +219,28 @@ class TestBatchUpdateTagsFilter:
         assert "tag" in sig.parameters, (
             "batch_update_tags must have a 'tag' parameter for tag-based filtering"
         )
+
+
+class TestProgressWidthClipping:
+    """update-db \\r progress lines must never wrap the terminal.
+
+    A len()-based slice lets a CJK title occupy twice the columns it has
+    characters; once the line wraps, every later \\r redraw repaints only the
+    last physical line and the screen above turns to residue.
+    """
+
+    def test_cjk_title_cannot_wrap_the_progress_line(self):
+        from zotero_mcp.semantic_search import _clip_to_width, _display_cols
+
+        # A 57-char CJK title + prefix ≈ 130 columns on an 80-col terminal.
+        line = "  [100%] 3/3 — " + "深" * 57 + "..."
+        assert _display_cols(line) > 120
+        clipped = _clip_to_width(line, 79)
+        assert _display_cols(clipped) <= 79
+
+    def test_ascii_clips_like_a_plain_slice(self):
+        from zotero_mcp.semantic_search import _clip_to_width
+
+        assert _clip_to_width("abcdef", 3) == "abc"
+        assert _clip_to_width("abc", 10) == "abc"
+        assert _clip_to_width("anything", 0) == ""

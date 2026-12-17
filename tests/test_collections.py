@@ -2,7 +2,7 @@
 
 Feature 1: zotero_create_collection
 Feature 2: zotero_search_collections
-Feature 3: zotero_manage_collections
+Feature 3: zotero_set_item_collections
 
 These tests are written BEFORE implementation. They will FAIL until
 the tool functions (create_collection, search_collections, manage_collections)
@@ -27,6 +27,7 @@ class FakeZoteroCollections(FakeZotero):
         self.removed_from_collections = []  # (collection_key, item)
         self.created_collections = []
         self.deleted_collections = []
+        self.updated_collections = []
 
     def create_collections(self, colls, **kwargs):
         self.created_collections.extend(colls)
@@ -52,6 +53,19 @@ class FakeZoteroCollections(FakeZotero):
     def delete_collection(self, collection, **kwargs):
         self.deleted_collections.append(collection)
         return _FakeResponse(204)
+
+    def update_collection(self, payload, **kwargs):
+        self.updated_collections.append(payload)
+        return _FakeResponse(204)
+
+    def collections_sub(self, key, **kwargs):
+        return [c for c in self._collections if c["data"].get("parentCollection") == key]
+
+
+def _written(zot):
+    """{item key: collections} as written back by zotero_set_item_collections,
+    which sends each item once with its final membership."""
+    return {it["key"]: it["data"]["collections"] for it in zot.updated}
 
 
 class _FakeResponse:
@@ -320,12 +334,24 @@ class TestSearchCollections:
 
 
 # ===========================================================================
-# Feature 3: zotero_manage_collections
+# Feature 3: zotero_set_item_collections (formerly zotero_manage_collections)
 # ===========================================================================
 
 
 class TestManageCollections:
-    """Tests for the manage_collections tool function."""
+    """Tests for the manage_collections implementation, exposed as the
+    zotero_set_item_collections tool."""
+
+    def test_registered_under_the_unambiguous_tool_name(self):
+        """The old name read as 'create/delete collections'; it manages an
+        item's membership, so the tool is named for that."""
+        import asyncio
+
+        from zotero_mcp._app import mcp
+
+        names = {t.name for t in asyncio.run(mcp.list_tools())}
+        assert "zotero_set_item_collections" in names
+        assert "zotero_manage_collections" not in names
 
     def test_add_items_to_collection(self, monkeypatch, fake_zot, ctx):
         """Add items to a collection."""
@@ -337,9 +363,7 @@ class TestManageCollections:
             ctx=ctx,
         )
 
-        assert len(fake_zot.added_to_collections) == 1
-        coll_key, items = fake_zot.added_to_collections[0]
-        assert coll_key == "ABC00003"
+        assert _written(fake_zot) == {"ITEM0001": ["ABC00001", "ABC00003"]}
         assert "success" in result.lower() or "added" in result.lower()
 
     def test_remove_items_from_collection(self, monkeypatch, fake_zot, ctx):
@@ -352,9 +376,7 @@ class TestManageCollections:
             ctx=ctx,
         )
 
-        assert len(fake_zot.removed_from_collections) == 1
-        coll_key, item = fake_zot.removed_from_collections[0]
-        assert coll_key == "ABC00003"
+        assert _written(fake_zot) == {"ITEM0002": []}
         assert "success" in result.lower() or "removed" in result.lower()
 
     def test_add_and_remove_in_one_call(self, monkeypatch, fake_zot, ctx):
@@ -368,8 +390,8 @@ class TestManageCollections:
             ctx=ctx,
         )
 
-        assert len(fake_zot.added_to_collections) >= 1
-        assert len(fake_zot.removed_from_collections) >= 1
+        assert _written(fake_zot) == {"ITEM0001": ["ABC00003"]}
+        assert len(fake_zot.updated) == 1  # one write carries both changes
         assert "success" in result.lower() or "added" in result.lower()
 
     def test_item_keys_as_json_string(self, monkeypatch, fake_zot, ctx):
@@ -383,7 +405,8 @@ class TestManageCollections:
         )
 
         # Should process both items
-        assert len(fake_zot.added_to_collections) >= 1
+        assert _written(fake_zot) == {"ITEM0001": ["ABC00001", "ABC00002"],
+                                      "ITEM0002": ["ABC00003", "ABC00002"]}
         assert "success" in result.lower() or "added" in result.lower()
 
     def test_add_to_as_json_string(self, monkeypatch, fake_zot, ctx):
@@ -396,7 +419,7 @@ class TestManageCollections:
             ctx=ctx,
         )
 
-        assert len(fake_zot.added_to_collections) >= 2
+        assert _written(fake_zot) == {"ITEM0001": ["ABC00001", "ABC00002", "ABC00003"]}
 
     def test_remove_from_as_json_string(self, monkeypatch, fake_zot, ctx):
         """remove_from passed as a JSON string should be normalized."""
@@ -408,7 +431,7 @@ class TestManageCollections:
             ctx=ctx,
         )
 
-        assert len(fake_zot.removed_from_collections) >= 1
+        assert _written(fake_zot) == {"ITEM0001": []}
 
     def test_single_string_item_key(self, monkeypatch, fake_zot, ctx):
         """A single item_key string (not a list) should be normalized to a list."""
@@ -420,7 +443,7 @@ class TestManageCollections:
             ctx=ctx,
         )
 
-        assert len(fake_zot.added_to_collections) >= 1
+        assert _written(fake_zot) == {"ITEM0001": ["ABC00001", "ABC00002"]}
 
     def test_hybrid_mode_fetches_from_write_client(self, monkeypatch, ctx):
         """In hybrid mode, items are fetched from write_zot (not read_zot)
@@ -448,7 +471,9 @@ class TestManageCollections:
         )
 
         # Write operations should go through write_zot
-        assert len(write_zot.added_to_collections) >= 1
+        assert _written(write_zot) == {"ITEM0001": ["COL00001"]}
+        assert write_zot.updated[0]["version"] == 99
+        assert read_zot.updated == []
 
     def test_local_only_mode_returns_error(self, monkeypatch, fake_zot, ctx):
         """In local-only mode, return clear error."""
@@ -484,9 +509,7 @@ class TestManageCollections:
             ctx=ctx,
         )
 
-        assert fake_zot.added_to_collections, f"nothing filed: {result}"
-        coll_key, _ = fake_zot.added_to_collections[0]
-        assert coll_key == "ABC00003"
+        assert _written(fake_zot) == {"ITEM0001": ["ABC00001", "ABC00003"]}, result
 
     def test_collection_path_resolution_in_add_to(self, monkeypatch, fake_zot, ctx):
         """A 'parent/child' path disambiguates nested collections."""
@@ -498,9 +521,7 @@ class TestManageCollections:
             ctx=ctx,
         )
 
-        assert fake_zot.added_to_collections, f"nothing filed: {result}"
-        coll_key, _ = fake_zot.added_to_collections[0]
-        assert coll_key == "ABC00002"
+        assert _written(fake_zot) == {"ITEM0001": ["ABC00001", "ABC00002"]}, result
 
     def test_multiple_items_batched(self, monkeypatch, fake_zot, ctx):
         """Multiple items should all be processed."""
@@ -551,3 +572,200 @@ class TestDeleteCollection:
 
         assert "local-only mode" in result
         assert fake_zot.deleted_collections == []
+
+
+# ===========================================================================
+# zotero_update_collection (#517)
+# ===========================================================================
+
+class TestUpdateCollection:
+    def test_rename_keeps_the_key(self, monkeypatch, fake_zot, ctx):
+        _patch_web_only(monkeypatch, fake_zot)
+        result = server.update_collection(collection_key="ABC00003", name="NLP & Speech", ctx=ctx)
+        assert "Updated collection" in result
+        (payload,) = fake_zot.updated_collections
+        assert payload["key"] == "ABC00003"
+        assert payload["name"] == "NLP & Speech"
+        assert payload["parentCollection"] is False
+
+    def test_move_under_parent_by_key(self, monkeypatch, fake_zot, ctx):
+        _patch_web_only(monkeypatch, fake_zot)
+        server.update_collection(collection_key="ABC00003", parent_collection="ABC00001", ctx=ctx)
+        (payload,) = fake_zot.updated_collections
+        assert payload["parentCollection"] == "ABC00001"
+        assert payload["name"] == "NLP Papers"
+
+    def test_move_under_parent_by_name(self, monkeypatch, fake_zot, ctx):
+        _patch_web_only(monkeypatch, fake_zot)
+        server.update_collection(collection_key="ABC00003", parent_collection="Machine Learning", ctx=ctx)
+        (payload,) = fake_zot.updated_collections
+        assert payload["parentCollection"] == "ABC00001"
+
+    def test_move_to_top_level(self, monkeypatch, fake_zot, ctx):
+        _patch_web_only(monkeypatch, fake_zot)
+        result = server.update_collection(collection_key="ABC00002", to_top_level=True, ctx=ctx)
+        assert "top level" in result
+        (payload,) = fake_zot.updated_collections
+        assert payload["parentCollection"] is False
+
+    def test_refuses_to_move_under_itself(self, monkeypatch, fake_zot, ctx):
+        _patch_web_only(monkeypatch, fake_zot)
+        result = server.update_collection(collection_key="ABC00001", parent_collection="ABC00001", ctx=ctx)
+        assert result.startswith("Error")
+        assert fake_zot.updated_collections == []
+
+    def test_refuses_to_move_under_its_own_subcollection(self, monkeypatch, fake_zot, ctx):
+        _patch_web_only(monkeypatch, fake_zot)
+        result = server.update_collection(collection_key="ABC00001", parent_collection="ABC00002", ctx=ctx)
+        assert result.startswith("Error")
+        assert "subcollections" in result
+        assert fake_zot.updated_collections == []
+
+    def test_nothing_to_change_is_an_error(self, monkeypatch, fake_zot, ctx):
+        _patch_web_only(monkeypatch, fake_zot)
+        result = server.update_collection(collection_key="ABC00001", ctx=ctx)
+        assert result.startswith("Error: nothing to change")
+
+    def test_parent_and_top_level_together_is_an_error(self, monkeypatch, fake_zot, ctx):
+        _patch_web_only(monkeypatch, fake_zot)
+        result = server.update_collection(
+            collection_key="ABC00003", parent_collection="ABC00001", to_top_level=True, ctx=ctx,
+        )
+        assert result.startswith("Error")
+        assert fake_zot.updated_collections == []
+
+    def test_unknown_collection(self, monkeypatch, fake_zot, ctx):
+        _patch_web_only(monkeypatch, fake_zot)
+        result = server.update_collection(collection_key="NOPE0000", name="x", ctx=ctx)
+        assert "Collection not found" in result
+
+    def test_same_name_writes_nothing(self, monkeypatch, fake_zot, ctx):
+        _patch_web_only(monkeypatch, fake_zot)
+        result = server.update_collection(collection_key="ABC00003", name="NLP Papers", ctx=ctx)
+        assert result.startswith("No change")
+        assert fake_zot.updated_collections == []
+
+    def test_local_only_mode_returns_error(self, monkeypatch, fake_zot, ctx):
+        _patch_local_only(monkeypatch, fake_zot)
+        result = server.update_collection(collection_key="ABC00003", name="x", ctx=ctx)
+        assert "local-only" in result
+
+
+# ===========================================================================
+# A parent named by an ambiguous name must not be picked arbitrarily
+# ===========================================================================
+
+
+@pytest.fixture
+def twin_readings(fake_zot):
+    """Two courses, each with its own 'Readings' subcollection."""
+    fake_zot._collections += [
+        {"key": "COURSEA1", "version": 1, "data": {"key": "COURSEA1", "name": "Course A", "parentCollection": False}},
+        {"key": "COURSEB1", "version": 1, "data": {"key": "COURSEB1", "name": "Course B", "parentCollection": False}},
+        {"key": "READA001", "version": 1, "data": {"key": "READA001", "name": "Readings", "parentCollection": "COURSEA1"}},
+        {"key": "READB001", "version": 1, "data": {"key": "READB001", "name": "Readings", "parentCollection": "COURSEB1"}},
+    ]
+    return fake_zot
+
+
+class TestAmbiguousParentCollection:
+    def test_create_refuses_an_ambiguous_parent_name(self, monkeypatch, twin_readings, ctx):
+        _patch_web_only(monkeypatch, twin_readings)
+        result = server.create_collection(name="Week 3", parent_collection="Readings", ctx=ctx)
+        assert twin_readings.created_collections == []
+        assert "READA001" in result and "READB001" in result
+
+    def test_create_accepts_a_parent_path(self, monkeypatch, twin_readings, ctx):
+        _patch_web_only(monkeypatch, twin_readings)
+        server.create_collection(name="Week 3", parent_collection="Course B/Readings", ctx=ctx)
+        assert twin_readings.created_collections[0]["parentCollection"] == "READB001"
+
+    def test_create_reads_an_all_caps_name_as_a_name(self, monkeypatch, fake_zot, ctx):
+        # Eight capitals look like a key; it is only one if such a key exists.
+        fake_zot._collections.append(
+            {"key": "PRJ00001", "version": 1, "data": {"key": "PRJ00001", "name": "PROJECTS", "parentCollection": False}}
+        )
+        _patch_web_only(monkeypatch, fake_zot)
+        server.create_collection(name="Sub", parent_collection="PROJECTS", ctx=ctx)
+        assert fake_zot.created_collections[0]["parentCollection"] == "PRJ00001"
+
+    def test_update_refuses_an_ambiguous_parent_name(self, monkeypatch, twin_readings, ctx):
+        _patch_web_only(monkeypatch, twin_readings)
+        result = server.update_collection(
+            collection_key="ABC00003", parent_collection="Readings", ctx=ctx
+        )
+        assert twin_readings.updated_collections == []
+        assert "READA001" in result and "READB001" in result
+
+    def test_update_accepts_a_parent_path(self, monkeypatch, twin_readings, ctx):
+        _patch_web_only(monkeypatch, twin_readings)
+        server.update_collection(
+            collection_key="ABC00003", parent_collection="Course A/Readings", ctx=ctx
+        )
+        assert twin_readings.updated_collections[0]["parentCollection"] == "READA001"
+
+
+# ===========================================================================
+# zotero_manage_collection (0.16): one tool for create/update/delete
+# ===========================================================================
+
+
+class TestManageCollection:
+    def test_create_dispatches(self, monkeypatch, fake_zot, ctx):
+        _patch_web_only(monkeypatch, fake_zot)
+        result = server.manage_collection(
+            action="create", name="Sub", parent_collection="Machine Learning", ctx=ctx
+        )
+        assert "NEWCOL0000" in result
+        assert fake_zot.created_collections[0]["parentCollection"] == "ABC00001"
+
+    def test_update_dispatches(self, monkeypatch, fake_zot, ctx):
+        _patch_web_only(monkeypatch, fake_zot)
+        result = server.manage_collection(
+            action="update", collection_key="ABC00003", to_top_level=False,
+            name="NLP & Speech", ctx=ctx,
+        )
+        assert "Updated collection" in result
+        assert fake_zot.updated_collections[0]["name"] == "NLP & Speech"
+
+    def test_delete_dispatches(self, monkeypatch, fake_zot, ctx):
+        _patch_web_only(monkeypatch, fake_zot)
+        result = server.manage_collection(action="delete", collection_key="ABC00001", ctx=ctx)
+        assert "Deleted" in result
+        assert fake_zot.deleted_collections[0]["key"] == "ABC00001"
+
+    @pytest.mark.parametrize(
+        "kwargs, needle",
+        [
+            ({"action": "create"}, "requires name"),
+            ({"action": "create", "name": "X", "collection_key": "ABC00001"}, "not collection_key"),
+            ({"action": "update", "name": "X"}, "requires collection_key"),
+            ({"action": "delete"}, "requires collection_key"),
+            ({"action": "delete", "collection_key": "ABC00001", "name": "X"}, "takes only collection_key"),
+        ],
+    )
+    def test_wrong_arguments_change_nothing(self, monkeypatch, fake_zot, ctx, kwargs, needle):
+        _patch_web_only(monkeypatch, fake_zot)
+        result = server.manage_collection(**kwargs, ctx=ctx)
+        assert needle in result
+        assert not fake_zot.created_collections
+        assert not fake_zot.deleted_collections
+
+
+def test_old_collection_tools_are_legacy_only():
+    import asyncio
+
+    from zotero_mcp.toolsets import TOOLSETS, apply_toolsets
+
+    old = {"zotero_create_collection", "zotero_update_collection", "zotero_delete_collection"}
+    assert old <= TOOLSETS["legacy"]
+    try:
+        apply_toolsets(server.mcp, raw=None, transport="stdio")
+        names = {t.name for t in asyncio.run(server.mcp.list_tools())}
+        assert "zotero_manage_collection" in names
+        assert not old & names
+        apply_toolsets(server.mcp, raw="default,legacy", transport="stdio")
+        names = {t.name for t in asyncio.run(server.mcp.list_tools())}
+        assert old <= names
+    finally:
+        apply_toolsets(server.mcp, raw="all", transport="streamable-http")

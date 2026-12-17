@@ -8,10 +8,14 @@ import pytest
 from conftest import DummyContext
 
 from zotero_mcp import server
+from zotero_mcp.tools import annotations
 
 
 class FakePage:
-    """Minimal fitz page stub with geometry and optional label."""
+    """Minimal fitz page stub with geometry and optional label.
+
+    It has no text, so sort indexes get character offset 0.
+    """
 
     def __init__(self, width=600, height=800, label="1", transformation_matrix=None):
         self.rect = types.SimpleNamespace(width=width, height=height)
@@ -46,6 +50,7 @@ def _patch_fitz(monkeypatch, pages):
     fake_fitz = types.ModuleType("fitz")
     fake_fitz.open = lambda *_args, **_kwargs: FakeDocument(pages)
     monkeypatch.setitem(sys.modules, "fitz", fake_fitz)
+    monkeypatch.setattr("zotero_mcp._pymupdf.fitz", fake_fitz)  # #642: code imports PyMuPDF through this helper
 
 
 def _pdf_attachment(key="ATTACH01", content_type="application/pdf"):
@@ -64,6 +69,7 @@ def _pdf_attachment(key="ATTACH01", content_type="application/pdf"):
 def test_create_area_annotation_happy_path(monkeypatch, fake_zot):
     fake_zot._items = [_pdf_attachment()]
 
+    monkeypatch.setattr("zotero_mcp.client.get_zotero_client", lambda: fake_zot)
     monkeypatch.setattr("zotero_mcp.client.get_web_zotero_client", lambda: fake_zot)
     monkeypatch.setattr("zotero_mcp.client.get_local_zotero_client", lambda: None)
     monkeypatch.setattr("zotero_mcp.client.get_active_library", lambda: None)
@@ -90,7 +96,7 @@ def test_create_area_annotation_happy_path(monkeypatch, fake_zot):
     assert "annotationText" not in created
     assert created["annotationComment"] == "Figure detail"
     assert created["annotationPageLabel"] == "7"
-    assert created["annotationSortIndex"] == "00000|000320|00060"
+    assert created["annotationSortIndex"] == "00000|000000|00160"
 
     position = json.loads(created["annotationPosition"])
     assert position == {
@@ -108,6 +114,7 @@ def test_create_area_annotation_offset_mediabox(monkeypatch, fake_zot):
     """
     fake_zot._items = [_pdf_attachment()]
 
+    monkeypatch.setattr("zotero_mcp.client.get_zotero_client", lambda: fake_zot)
     monkeypatch.setattr("zotero_mcp.client.get_web_zotero_client", lambda: fake_zot)
     monkeypatch.setattr("zotero_mcp.client.get_local_zotero_client", lambda: None)
     monkeypatch.setattr("zotero_mcp.client.get_active_library", lambda: None)
@@ -141,7 +148,7 @@ def test_create_area_annotation_offset_mediabox(monkeypatch, fake_zot):
     # y -> 840.2 - y.
     (rect,) = position["rects"]
     assert rect == pytest.approx([101.43, 363.98, 280.02, 681.46], abs=1e-4)
-    assert created["annotationSortIndex"] == "00000|000363|00101"
+    assert created["annotationSortIndex"] == "00000|000000|00112"
 
 
 @pytest.mark.parametrize(
@@ -171,6 +178,7 @@ def test_create_area_annotation_rejects_invalid_rectangles(kwargs, message):
 def test_create_area_annotation_rejects_non_pdf_attachment(monkeypatch, fake_zot):
     fake_zot._items = [_pdf_attachment(content_type="text/html")]
 
+    monkeypatch.setattr("zotero_mcp.client.get_zotero_client", lambda: fake_zot)
     monkeypatch.setattr("zotero_mcp.client.get_web_zotero_client", lambda: fake_zot)
     monkeypatch.setattr("zotero_mcp.client.get_local_zotero_client", lambda: None)
     monkeypatch.setattr("zotero_mcp.client.get_active_library", lambda: None)
@@ -188,7 +196,10 @@ def test_create_area_annotation_rejects_non_pdf_attachment(monkeypatch, fake_zot
     assert "not a PDF attachment" in result
 
 
-def test_create_area_annotation_requires_web_api(monkeypatch):
+def test_create_area_annotation_requires_a_writable_backend(monkeypatch):
+    """With no local key and no web credentials there is nowhere to write."""
+    monkeypatch.setenv("ZOTERO_LOCAL", "true")
+    monkeypatch.setattr("zotero_mcp.client.get_local_write_client", lambda: None)
     monkeypatch.setattr("zotero_mcp.client.get_web_zotero_client", lambda: None)
     monkeypatch.setattr("zotero_mcp.client.get_local_zotero_client", lambda: None)
 
@@ -202,5 +213,216 @@ def test_create_area_annotation_requires_web_api(monkeypatch):
         ctx=DummyContext(),
     )
 
-    assert "Web API credentials required for creating annotations" in result
+    assert "Cannot perform write operations" in result
+    # Both routes out are named, so the caller can pick the one that applies.
+    assert "authorize-local" in result
+    assert "ZOTERO_API_KEY" in result
 
+
+# ---------------------------------------------------------------------------
+# Merged zotero_create_annotation surface: highlight vs area dispatch
+# ---------------------------------------------------------------------------
+
+
+def test_create_annotation_rect_creates_area_annotation(monkeypatch, fake_zot):
+    """rect= must reach the area path with the geometry intact."""
+    fake_zot._items = [_pdf_attachment()]
+
+    monkeypatch.setattr("zotero_mcp.client.get_zotero_client", lambda: fake_zot)
+    monkeypatch.setattr("zotero_mcp.client.get_web_zotero_client", lambda: fake_zot)
+    monkeypatch.setattr("zotero_mcp.client.get_local_zotero_client", lambda: None)
+    monkeypatch.setattr("zotero_mcp.client.get_active_library", lambda: None)
+    _patch_fitz(monkeypatch, [FakePage(width=600, height=800, label="7")])
+
+    result = annotations.create_annotation(
+        attachment_key="ATTACH01",
+        page=1,
+        rect=[0.1, 0.2, 0.3, 0.4],
+        comment="Figure detail",
+        ctx=DummyContext(),
+    )
+
+    assert "Successfully created area annotation" in result
+    created = fake_zot.created[0]
+    assert created["annotationType"] == "image"
+    assert created["annotationSortIndex"] == "00000|000000|00160"
+    assert json.loads(created["annotationPosition"]) == {
+        "pageIndex": 0,
+        "rects": [[60.0, 320.0, 240.0, 640.0]],
+    }
+
+
+def test_create_annotation_text_creates_highlight(monkeypatch):
+    """text= must reach the highlight path, untouched by the area branch."""
+    calls = []
+
+    def _fake_highlight(**kwargs):
+        calls.append(kwargs)
+        return "highlighted"
+
+    monkeypatch.setattr(annotations, "_create_highlight_annotation", _fake_highlight)
+
+    result = annotations.create_annotation(
+        attachment_key="ATTACH01",
+        page=4,
+        text="working memory",
+        comment="cite me",
+        color="#5fb236",
+        tags=["to-cite"],
+        ctx=DummyContext(),
+    )
+
+    assert result == "highlighted"
+    assert calls[0]["page"] == 4
+    assert calls[0]["text"] == "working memory"
+    assert calls[0]["comment"] == "cite me"
+    assert calls[0]["color"] == "#5fb236"
+    assert calls[0]["tags"] == ["to-cite"]
+
+
+def test_create_annotation_underline_reaches_the_text_path(monkeypatch):
+    calls = []
+    monkeypatch.setattr(annotations, "_create_highlight_annotation",
+                        lambda **kwargs: calls.append(kwargs) or "underlined")
+
+    result = annotations.create_annotation(
+        attachment_key="ATTACH01", page=4, text="working memory", underline=True,
+        ctx=DummyContext(),
+    )
+
+    assert result == "underlined"
+    assert calls[0]["underline"] is True and calls[0]["text"] == "working memory"
+
+
+@pytest.mark.parametrize("kwargs", [
+    {},
+    {"rect": [0.1, 0.2, 0.3, 0.4]},
+    {"note": [0.5, 0.5], "comment": "c"},
+])
+def test_create_annotation_underline_needs_text(kwargs):
+    result = annotations.create_annotation(
+        attachment_key="ATTACH01", page=1, underline=True, ctx=DummyContext(), **kwargs
+    )
+
+    assert "underline applies to text" in result
+
+
+def test_create_annotation_rejects_text_and_rect_together():
+    result = annotations.create_annotation(
+        attachment_key="ATTACH01",
+        page=1,
+        text="working memory",
+        rect=[0.1, 0.2, 0.3, 0.4],
+        ctx=DummyContext(),
+    )
+
+    assert "not both" in result
+
+
+def test_create_annotation_rejects_incomplete_rect():
+    result = annotations.create_annotation(
+        attachment_key="ATTACH01", page=1, rect=[0.1, 0.2, 0.3], ctx=DummyContext()
+    )
+
+    assert "exactly four numbers" in result
+
+
+def test_create_annotation_requires_text_or_rect():
+    result = annotations.create_annotation(
+        attachment_key="ATTACH01", page=1, ctx=DummyContext()
+    )
+
+    assert "nothing to annotate" in result
+
+
+def test_create_annotation_rect_still_validates_geometry(monkeypatch):
+    """Rectangle bounds checks survive the merge (no client work needed)."""
+    result = annotations.create_annotation(
+        attachment_key="ATTACH01",
+        page=1,
+        rect=[0.9, 0.2, 0.2, 0.1],
+        ctx=DummyContext(),
+    )
+
+    assert "Rectangle must fit within the page width" in result
+
+
+def test_create_annotation_rect_accepts_stringified_json(monkeypatch, fake_zot):
+    """MCP clients that stringify untyped params send rect as a JSON string.
+
+    The sibling ``tags`` parameter on this same tool already tolerates this
+    (see ``_helpers._normalize_str_list_input``); rect must too.
+    """
+    fake_zot._items = [_pdf_attachment()]
+
+    monkeypatch.setattr("zotero_mcp.client.get_zotero_client", lambda: fake_zot)
+    monkeypatch.setattr("zotero_mcp.client.get_web_zotero_client", lambda: fake_zot)
+    monkeypatch.setattr("zotero_mcp.client.get_local_zotero_client", lambda: None)
+    monkeypatch.setattr("zotero_mcp.client.get_active_library", lambda: None)
+    _patch_fitz(monkeypatch, [FakePage(width=600, height=800, label="7")])
+
+    result = annotations.create_annotation(
+        attachment_key="ATTACH01",
+        page=1,
+        rect="[0.1, 0.2, 0.3, 0.4]",
+        comment="Figure detail",
+        ctx=DummyContext(),
+    )
+
+    assert "Successfully created area annotation" in result
+    created = fake_zot.created[0]
+    assert json.loads(created["annotationPosition"]) == {
+        "pageIndex": 0,
+        "rects": [[60.0, 320.0, 240.0, 640.0]],
+    }
+
+
+def test_create_annotation_rect_rejects_malformed_json_string():
+    result = annotations.create_annotation(
+        attachment_key="ATTACH01",
+        page=1,
+        rect="[0.1, 0.2, 0.3]",
+        ctx=DummyContext(),
+    )
+
+    assert "exactly four numbers" in result
+
+
+def test_create_annotation_rect_rejects_non_json_string():
+    result = annotations.create_annotation(
+        attachment_key="ATTACH01",
+        page=1,
+        rect="not json at all",
+        ctx=DummyContext(),
+    )
+
+    assert "exactly four numbers" in result
+
+
+def test_create_annotation_rect_rejects_non_list_json_string():
+    result = annotations.create_annotation(
+        attachment_key="ATTACH01",
+        page=1,
+        rect='{"x": 0.1, "y": 0.2, "width": 0.3, "height": 0.4}',
+        ctx=DummyContext(),
+    )
+
+    assert "exactly four numbers" in result
+
+
+def test_create_annotation_rect_rejects_non_numeric_entries():
+    result = annotations.create_annotation(
+        attachment_key="ATTACH01",
+        page=1,
+        rect='["a", "b", "c", "d"]',
+        ctx=DummyContext(),
+    )
+
+    assert "exactly four numbers" in result
+
+
+def test_normalize_float_list_input_rejects_unsupported_type():
+    from zotero_mcp.tools._helpers import _normalize_float_list_input
+
+    assert _normalize_float_list_input(42, 4, "rect") is None
+    assert _normalize_float_list_input(None, 4, "rect") is None

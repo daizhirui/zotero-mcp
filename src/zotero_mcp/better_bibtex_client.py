@@ -3,12 +3,50 @@ Helper for accessing Zotero via Better BibTeX JSON-RPC API.
 Provides direct access to Zotero's annotations without requiring PDF extraction.
 """
 
+import logging
 import json
 import os
 import re
 from typing import Any
 
 import requests
+
+logger = logging.getLogger(__name__)
+
+
+
+_warned: set[str] = set()
+
+
+def _warn_once(message: str) -> None:
+    """Log a warning the first time this process sees it, not on every call."""
+    if message not in _warned:
+        _warned.add(message)
+        logger.warning(message)
+
+
+def _attachments_failure(error: Exception) -> str:
+    """One line on why item.attachments failed; the caller then reads Zotero directly."""
+    if "renderAnnotations" in str(error) or "rendered annotation" in str(error):
+        # Better BibTeX has Zotero render missing area-annotation thumbnails
+        # first, and that step can fail inside Zotero (2026-11-20).
+        return ("Better BibTeX could not list attachments: Zotero failed to render an area "
+                "annotation thumbnail. Annotations are read from Zotero instead; to get the "
+                "thumbnails, open the PDF in Zotero's reader, or restart Zotero.")
+    first = str(error).strip().splitlines()[0] if str(error).strip() else type(error).__name__
+    return f"Better BibTeX could not list attachments ({first[:160]}); annotations are read from Zotero instead."
+
+class BetterBibTexError(Exception):
+    """A Better BibTeX JSON-RPC call could not produce a result.
+
+    Raised instead of returning an empty string so that a failure is
+    distinguishable from a legitimately empty result. BBT returns a *null*
+    citekey (not an error) for items it does not index — trashed items are
+    the common case — and the previous ``return ""`` collapsed that, RPC
+    errors, and timeouts into a value the caller could not tell apart from
+    "this item has no BibTeX" or "this item does not exist" (#465 follow-up).
+    """
+
 
 # Matches the opening ``@type{`` line of a BibTeX entry where the citekey is
 # either absent or followed immediately by the comma + newline that a
@@ -162,21 +200,22 @@ class ZoteroBetterBibTexAPI:
             raise Exception(f"No items returned for citekey: {citekey}")
         return items[0]
 
-    def get_attachments(self, citekey: str, library_id: int) -> list[dict[str, Any]]:
+    def get_attachments(self, citekey: str, library_id: int | str | None) -> list[dict[str, Any]]:
         """
         Get all attachments for an item.
 
         Args:
             citekey: The citation key of the item
-            library_id: The library ID
+            library_id: The library selector, or None for the personal library
 
         Returns:
             A list of attachment data
         """
         try:
-            return self._make_request("item.attachments", [citekey, library_id])
+            params = [citekey] if library_id is None else [citekey, library_id]
+            return self._make_request("item.attachments", params)
         except Exception as e:
-            print(f"Warning: Could not get attachments: {e}")
+            _warn_once(_attachments_failure(e))
             return []
 
     def get_annotations_from_attachment(self, attachment: dict[str, Any]) -> list[dict[str, Any]]:
@@ -194,6 +233,17 @@ class ZoteroBetterBibTexAPI:
             return []
 
         return attachment.get('annotations', [])
+
+    def citation_key(self, item_key: str) -> str | None:
+        """
+        The citation key Better BibTeX holds for an item, by its item key.
+
+        A bare item key is looked up in My Library, which is how
+        ``item.citationkey`` reads one; an item of a group library, or one
+        Better BibTeX has no key for, gives None.
+        """
+        mapping = self._make_request("item.citationkey", {"item_keys": [item_key]})
+        return (mapping or {}).get(item_key) or None
 
     def search_citekeys(self, query: str, limit: int = 10) -> list[dict[str, Any]]:
         """
@@ -230,7 +280,7 @@ class ZoteroBetterBibTexAPI:
             return cite_key_results
 
         except Exception as e:
-            print(f"Error searching for cite keys: {e}")
+            logger.warning(f"Error searching for cite keys: {e}")
             return []
 
     def export_bibtex(self, item_key: str, library_id: int = 1) -> str:
@@ -242,7 +292,11 @@ class ZoteroBetterBibTexAPI:
             library_id: Library ID (default: 1 = Personal Library)
 
         Returns:
-            BibTeX formatted string
+            BibTeX formatted string (never empty).
+
+        Raises:
+            BetterBibTexError: if BBT has no citation key for the item, the
+                JSON-RPC call fails, or the export comes back blank.
         """
         try:
             # Better BibTeX translator ID for BibTeX export
@@ -256,12 +310,15 @@ class ZoteroBetterBibTexAPI:
             )
 
             if not citation_mapping:
-                raise Exception(f"No citation key found for item: {item_key}")
+                raise BetterBibTexError(f"No citation key found for item: {item_key}")
 
             citation_key = citation_mapping.get(item_key)
 
             if not citation_key:
-                raise Exception(f"Citation key not found for item: {item_key}")
+                raise BetterBibTexError(
+                    f"Better BibTeX has no citation key for item {item_key} "
+                    "(BBT does not index trashed items)"
+                )
 
             # Step 2: Export BibTeX using the citation key.
             export_result = self._make_request(
@@ -284,14 +341,22 @@ class ZoteroBetterBibTexAPI:
             else:
                 bibtex_str = str(export_result)
 
+            if not bibtex_str or not bibtex_str.strip():
+                raise BetterBibTexError(
+                    f"Better BibTeX returned an empty export for item: {item_key}"
+                )
+
             # BBT's ``item.export`` omits the citekey from the @-line in some
             # versions (#293 Bug 2) — entries come back as ``@article{`` with
             # an empty key. Inject the citekey we already resolved above.
             return _inject_citekey(bibtex_str, citation_key)
 
+        except BetterBibTexError:
+            raise
         except Exception as e:
-            print(f"Error exporting BibTeX: {e}")
-            return ""
+            raise BetterBibTexError(
+                f"Better BibTeX export failed for item {item_key}: {e}"
+            ) from e
 
 
 def process_annotation(annotation: dict[str, Any], attachment: dict[str, Any], format_type: str = 'markdown') -> dict[str, Any]:
@@ -347,6 +412,10 @@ def process_annotation(annotation: dict[str, Any], attachment: dict[str, Any], f
             'color': color,
             'annotatedText': text,
             'comment': comment,
+            # Tags live on the annotation itself; carry them through so callers
+            # can surface them (#377). Shape varies by Better BibTeX version
+            # (bare strings or {"tag": ...} dicts) — callers normalize.
+            'tags': annotation.get('tags', []),
             'page': page,
             'pageLabel': page_label,
             'x': x,
@@ -367,7 +436,7 @@ def process_annotation(annotation: dict[str, Any], attachment: dict[str, Any], f
         return result
 
     except Exception as e:
-        print(f"Error processing annotation: {e}")
+        logger.warning(f"Error processing annotation: {e}")
         return {}
 
 def format_annotation_markdown(annotation: dict[str, Any]) -> str:

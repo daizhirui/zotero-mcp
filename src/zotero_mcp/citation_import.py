@@ -17,12 +17,13 @@ silently.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable
 from typing import Any
 
 import bibtexparser
-from bibtexparser.bparser import BibTexParser
-from bibtexparser.customization import convert_to_unicode
+
+from zotero_mcp import schema
 
 # ---------------------------------------------------------------------------
 # Type maps
@@ -57,7 +58,7 @@ BIBTEX_TYPE_MAP = {
     "audio": "audioRecording",
     "video": "videoRecording",
     "letter": "letter",
-    "standard": "document",
+    "standard": "standard",
     "periodical": "journalArticle",
     "collection": "book",
 }
@@ -77,7 +78,7 @@ CSL_TYPE_MAP = {
     "post": "forumPost",
     "patent": "patent",
     "manuscript": "manuscript",
-    "dataset": "document",
+    "dataset": "dataset",
     "entry-encyclopedia": "encyclopediaArticle",
     "entry-dictionary": "dictionaryEntry",
     "speech": "presentation",
@@ -97,6 +98,45 @@ CSL_TYPE_MAP = {
     "review": "journalArticle",
     "review-book": "journalArticle",
     "treaty": "document",
+    # Crossref's /transform/application/vnd.citationstyles.csl+json endpoint
+    # is the most common source of CSL JSON in practice, but it keeps
+    # Crossref's own type vocabulary rather than the CSL spec's:
+    # "journal-article" for "article-journal", "book-chapter" for "chapter".
+    # Without these aliases every one of them falls through to "document",
+    # whose template has no publicationTitle/volume/issue/pages — so the
+    # journal name, volume, issue and page range are dropped silently.
+    # Only "book" and "report" spell the same in both vocabularies.
+    "journal-article": "journalArticle",
+    "proceedings-article": "conferencePaper",
+    "book-chapter": "bookSection",
+    "book-part": "bookSection",
+    "book-section": "bookSection",
+    "reference-entry": "dictionaryEntry",
+    "monograph": "book",
+    "edited-book": "book",
+    "reference-book": "book",
+    "book-set": "book",
+    "book-series": "book",
+    "book-track": "bookSection",
+    "proceedings": "book",
+    "proceedings-series": "book",
+    "report-component": "report",
+    "report-series": "report",
+    "dissertation": "thesis",
+    "posted-content": "preprint",
+    # Container types. Publishers do register ordinary articles as these — a
+    # "journal-issue" carrying a title, volume, issue and page range is an
+    # article — and journalArticle has somewhere to put those fields where
+    # "document", the fallthrough, does not.
+    "journal-issue": "journalArticle",
+    "journal-volume": "journalArticle",
+    "journal": "journalArticle",
+    "database": "dataset",
+    "standard": "standard",
+    "component": "document",
+    "grant": "document",
+    "peer-review": "document",
+    "other": "document",
 }
 
 
@@ -128,10 +168,24 @@ def _parse_bibtex_author_list(raw: str) -> list[dict[str, str]]:
     parts = _split_bibtex_authors(raw)
     creators = []
     for part in parts:
-        name = part.strip().strip("{}").strip()
-        if not name:
+        part = part.strip()
+        # A name in one brace group is a single token to BibTeX
+        # ("{Centers for Disease Control and Prevention}"): one name field.
+        braced = _is_brace_group(part)
+        name = part.strip("{}").strip()
+        # "and others" is BibTeX for et al., not a person named Others.
+        if not name or name.lower() == "others":
             continue
-        if "," in name and name.count(",") == 1 and not _looks_corporate(name):
+        if braced and not _is_person_in_braces(name):
+            creators.append({"creatorType": "author", "name": name})
+        elif (split := _split_suffix_name(name)) and not _looks_corporate(name):
+            last, first = split
+            creators.append({
+                "creatorType": "author",
+                "firstName": first,
+                "lastName": last,
+            })
+        elif "," in name and name.count(",") == 1 and not _looks_corporate(name):
             last, first = [x.strip() for x in name.split(",", 1)]
             creators.append({
                 "creatorType": "author",
@@ -150,8 +204,72 @@ def _parse_bibtex_author_list(raw: str) -> list[dict[str, str]]:
     return creators
 
 
+# BibTeX separates names with "and" between any whitespace, newlines
+# included: exported .bib files wrap long author lists mid-field.
+_AND_SEPARATOR = re.compile(r"\s+and\s+", re.IGNORECASE)
+
+
+_NAME_SUFFIXES = frozenset({"jr", "sr", "ii", "iii", "iv", "v", "vi"})
+
+
+def _is_name_suffix(part: str) -> bool:
+    return part.strip().rstrip(".").lower() in _NAME_SUFFIXES
+
+
+def _split_suffix_name(name: str) -> tuple[str, str] | None:
+    """(lastName, firstName) for a BibTeX name with a suffix, else None.
+
+    BibTeX writes it "von Last, Jr, First"; some exporters write "Last, First,
+    Jr". The suffix goes after the given name, as the CSL import does. When
+    both fields look like a suffix ("Nabokov, Jr., V."), BibTeX's own order
+    wins: the middle field is the suffix.
+    """
+    parts = [p.strip() for p in name.split(",")]
+    if len(parts) != 3 or not all(parts):
+        return None
+    last, mid, end = parts
+    if _is_name_suffix(mid):
+        return last, f"{end}, {mid}"
+    if _is_name_suffix(end):
+        return last, f"{mid}, {end}"
+    return None
+
+
+def _is_brace_group(s: str) -> bool:
+    """True when ``s`` is one ``{...}`` group: its first brace closes at the end."""
+    if not (s.startswith("{") and s.endswith("}")):
+        return False
+    depth = 0
+    for i, ch in enumerate(s):
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i == len(s) - 1
+    return False
+
+
+def _is_person_in_braces(name: str) -> bool:
+    """Unchanged behaviour for "{Doe, Jane}": a braced ``Last, First`` stays a person."""
+    return name.count(",") == 1 and not _looks_corporate(name) and " and " not in name
+
+
+def _decode_names(raw: str, decode: Callable[[str], str]) -> str:
+    """Decode LaTeX in a name list one name at a time. Decoding the whole list
+    drops the braces that keep "{Barnes and Noble}" one name, and the later
+    split on ``and`` then cuts it in two. A name that was one brace group
+    keeps its outer braces."""
+    out = []
+    for part in _split_bibtex_authors(raw):
+        text = part.strip()
+        decoded = decode(text)
+        out.append("{" + decoded + "}" if _is_brace_group(text) else decoded)
+    return " and ".join(out)
+
+
 def _split_bibtex_authors(raw: str) -> list[str]:
-    """Split on ' and ' while respecting brace groups."""
+    """Split on whitespace-delimited ``and`` while respecting brace groups."""
     out = []
     buf = []
     depth = 0
@@ -164,10 +282,10 @@ def _split_bibtex_authors(raw: str) -> list[str]:
         elif ch == "}":
             depth = max(0, depth - 1)
             buf.append(ch)
-        elif depth == 0 and raw[i:i + 5].lower() == " and ":
+        elif depth == 0 and (sep := _AND_SEPARATOR.match(raw, i)):
             out.append("".join(buf))
             buf = []
-            i += 5
+            i = sep.end()
             continue
         else:
             buf.append(ch)
@@ -188,6 +306,17 @@ def _csl_names_to_creators(names: list[dict], creator_type: str) -> list[dict]:
             entry = {"creatorType": creator_type}
             given = (n.get("given") or "").strip()
             family = (n.get("family") or "").strip()
+            # Particles and suffix are separate CSL keys; Zotero has only
+            # two name parts, so fold them back in ("van der" + "Maaten").
+            ndp = (n.get("non-dropping-particle") or "").strip()
+            if ndp and family:
+                family = ndp + ("" if ndp[-1] in "'’-" else " ") + family
+            dp = (n.get("dropping-particle") or "").strip()
+            if dp and given:
+                given = f"{given} {dp}"
+            suffix = (n.get("suffix") or "").strip()
+            if suffix and given:
+                given = f"{given}, {suffix}"
             if given:
                 entry["firstName"] = given
             if family:
@@ -242,7 +371,13 @@ def _format_csl_date(issued: Any) -> str:
         return str(issued["literal"]).strip()
     dp = issued.get("date-parts")
     if isinstance(dp, list) and dp and isinstance(dp[0], list):
-        parts = [str(p).strip() for p in dp[0] if str(p).strip()]
+        # A part CSL leaves null ends the date: Crossref sends "issued":
+        # {"date-parts": [[null]]} for a record with no date.
+        parts = []
+        for p in dp[0]:
+            if p is None or not str(p).strip():
+                break
+            parts.append(str(p).strip())
         # Zero-pad month/day
         if len(parts) >= 2:
             parts[1] = parts[1].zfill(2)
@@ -258,23 +393,74 @@ def _format_csl_date(issued: Any) -> str:
 # BibTeX parsing
 # ---------------------------------------------------------------------------
 
+# Fields whose value is not LaTeX: decoding a URL turns its ``&`` into spaces,
+# and a page range's ``--`` into a dash the converter no longer recognises.
+_BIBTEX_VERBATIM_FIELDS = frozenset({"url", "doi", "file", "eprint", "pages"})
+_BIBTEX_NAME_FIELDS = frozenset({"author", "editor", "translator"})
+
+
+def _parse_bibtex_v1(text: str) -> list[tuple[str, str, dict]]:
+    from bibtexparser.bparser import BibTexParser
+    from bibtexparser.customization import convert_to_unicode
+
+    parser = BibTexParser(common_strings=True)
+
+    def customization(record):
+        names = {k: record.pop(k) for k in _BIBTEX_NAME_FIELDS if k in record}
+        record = convert_to_unicode(dict(record))
+        for k, v in names.items():
+            one = {"ID": "x", "ENTRYTYPE": "misc"}
+            record[k] = _decode_names(v, lambda t: convert_to_unicode({**one, "t": t})["t"])
+        return record
+
+    parser.customization = customization
+    parser.ignore_nonstandard_types = False
+    db = bibtexparser.loads(text, parser=parser)
+    return [
+        (e.get("ENTRYTYPE") or "", e.get("ID") or "",
+         {k: v for k, v in e.items() if k not in ("ENTRYTYPE", "ID")})
+        for e in db.entries
+    ]
+
+
+def _parse_bibtex_v2(text: str) -> list[tuple[str, str, dict]]:
+    from bibtexparser.model import Entry
+    from pylatexenc.latex2text import LatexNodes2Text
+
+    decode = LatexNodes2Text(math_mode="verbatim").latex_to_text
+    out = []
+    for block in bibtexparser.parse_string(text).blocks:
+        # A repeated citekey or field name is set aside as a failed block that
+        # still carries the parsed entry; 1.x kept those entries, so do we.
+        entry = block if isinstance(block, Entry) else getattr(block, "ignore_error_block", None)
+        if not isinstance(entry, Entry):
+            continue
+        fields = {}
+        for f in entry.fields:
+            key, value = f.key.lower(), f.value
+            if isinstance(value, str) and key not in _BIBTEX_VERBATIM_FIELDS:
+                try:
+                    value = (_decode_names(value, decode) if key in _BIBTEX_NAME_FIELDS
+                             else decode(value))
+                except Exception:
+                    pass  # keep the raw text over losing the field
+            fields[key] = value
+        out.append((entry.entry_type, entry.key, fields))
+    return out
+
+
 def parse_bibtex(text: str) -> list[dict]:
     """Parse a BibTeX string and return a list of structured entries.
 
-    Each entry: ``{"entry_type": str, "citekey": str, "fields": dict}``.
-    Applies ``convert_to_unicode`` so LaTeX accents become unicode.
+    Each entry: ``{"entry_type": str, "citekey": str, "fields": dict}``, with
+    LaTeX accents decoded to unicode. Works on bibtexparser 1.x and 2.x, whose
+    APIs share nothing: pyzotero requires 1.x up to 1.16 and 2.x from 1.17.
     """
-    parser = BibTexParser(common_strings=True)
-    parser.customization = convert_to_unicode
-    parser.ignore_nonstandard_types = False
-    db = bibtexparser.loads(text or "", parser=parser)
-    results = []
-    for e in db.entries:
-        entry_type = (e.get("ENTRYTYPE") or "").lower()
-        citekey = e.get("ID") or ""
-        fields = {k: v for k, v in e.items() if k not in ("ENTRYTYPE", "ID")}
-        results.append({"entry_type": entry_type, "citekey": citekey, "fields": fields})
-    return results
+    parse = _parse_bibtex_v2 if hasattr(bibtexparser, "parse_string") else _parse_bibtex_v1
+    return [
+        {"entry_type": entry_type.lower(), "citekey": citekey, "fields": fields}
+        for entry_type, citekey, fields in parse(text or "")
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -412,10 +598,17 @@ def bibtex_entry_to_zotero(
 
     # Standard fields
     _set_if_in_template(template, "volume", (fields.get("volume") or "").strip())
+    # BibTeX ``number`` is the type's own number where it has one (a report's
+    # reportNumber, a patent's patentNumber, a standard's number: all on the
+    # schema's ``number`` base field) and the issue of a journal otherwise.
+    number = (fields.get("number") or "").strip()
+    if _set_if_in_template(template, schema.resolve_field(zot_type, "number"), number):
+        number = ""
+    _set_if_in_template(template, "issue", (fields.get("issue") or number).strip())
+    # The body that issued it: a standard's organization, a patent's issuing
+    # authority (the schema's ``authority`` base field).
     _set_if_in_template(
-        template,
-        "issue",
-        (fields.get("issue") or fields.get("number") or "").strip(),
+        template, schema.resolve_field(zot_type, "authority"), (fields.get("organization") or "").strip()
     )
     pages = (fields.get("pages") or "").strip().replace("--", "-")
     _set_if_in_template(template, "pages", pages)
@@ -450,9 +643,6 @@ def bibtex_entry_to_zotero(
     _set_if_in_template(template, "institution", (fields.get("institution") or "").strip())
     _set_if_in_template(template, "university", (fields.get("school") or "").strip())
 
-    # Patent fields
-    if zot_type == "patent":
-        _set_if_in_template(template, "patentNumber", (fields.get("number") or "").strip())
 
     # Keywords -> tags
     kw = fields.get("keywords") or fields.get("keyword") or ""
@@ -475,7 +665,8 @@ def bibtex_entry_to_zotero(
     # PMID / PMCID
     for src_key, label in (("pmid", "PMID"), ("pmcid", "PMCID")):
         val = (fields.get(src_key) or "").strip()
-        if val:
+        # Zotero 7.1+ has native PMID and PMCID fields; Extra only where it has not.
+        if val and not _set_if_in_template(template, label, val):
             _append_extra(template, f"{label}: {val}")
 
     # Note -> extra
@@ -522,75 +713,124 @@ def _split_keywords(raw: str) -> list[str]:
 # CSL JSON -> Zotero
 # ---------------------------------------------------------------------------
 
+def _csl_text(value: Any) -> str:
+    """One trimmed string out of a CSL field that may arrive as an array.
+
+    The CSL spec types these fields as strings, but real producers disagree.
+    Crossref's transform endpoint sends ``ISSN`` and ``ISBN`` as arrays, and
+    its plain ``/works/{doi}`` payload does the same for ``title`` and
+    ``container-title``; other exporters wrap ``container-title`` too. Take
+    the first non-empty element in that case — the further ISSNs are the same
+    journal's other media forms — so a provider response converts instead of
+    raising ``AttributeError`` on ``.strip()``.
+
+    Numbers pass through ``str`` as well: ``volume`` and ``issue`` arrive as
+    integers often enough to matter.
+    """
+    if isinstance(value, list):
+        value = next((v for v in value if v is not None and str(v).strip()), "")
+    # An object is not text: Crossref's ``license`` is a list of them, and its
+    # repr must not be written to the field CSL's ``license`` maps to.
+    if value is None or isinstance(value, (dict, list)):
+        return ""
+    return str(value).strip()
+
+
+# Zotero's CSL crosswalk name -> the CSL 1.0.2 names producers (Crossref,
+# citeproc exports) send for the same variable.
+_CSL_SPEC_NAMES = {"journalAbbreviation": ("container-title-short",)}
+
+
+# A CSL ``id`` usable as a citation key: one token with a letter in it and
+# none of the characters a path or URL would bring.
+_CITEKEY_LIKE = re.compile(r"^(?=.*[^\W\d_])[^\s/\\{}%#~,]+$")
+# ...and not a reference manager's placeholder (Mendeley and Word: "ITEM-1").
+_RECORD_ID = re.compile(r"^ITEM-\d+$", re.IGNORECASE)
+
+# Plain-valued keys of a Crossref record that describe the record, not the work.
+_PROVIDER_KEYS = frozenset({
+    "reference-count", "references-count", "is-referenced-by-count",
+    "member", "prefix", "score",
+})
+
+
+def _csl_variables() -> set[str]:
+    """Every CSL variable Zotero's crosswalk knows, under either spelling."""
+    names = {*schema.csl_text_fields(), *schema.csl_date_fields(), *schema.csl_name_variables()}
+    for aliases in _CSL_SPEC_NAMES.values():
+        names.update(aliases)
+    return names
+
+
 def csl_json_to_zotero(
     csl: dict,
     template_fn: Callable[[str], dict],
 ) -> dict:
-    """Convert one CSL JSON object into a Zotero item dict."""
+    """Convert one CSL JSON object into a Zotero item dict.
+
+    Fields, dates and creators are mapped through Zotero's own CSL crosswalk
+    (``schema.csl_*``) and resolved to the item type's actual field, so a
+    variable lands wherever that type keeps it (``number`` is ``reportNumber``
+    on a report and ``number`` on a standard) and a type or field Zotero adds
+    is covered by the next schema refresh, not a code change. Every variable
+    that is not written to a field is kept in Extra as ``name: value``.
+    """
     csl_type = (csl.get("type") or "").lower()
-    zot_type = CSL_TYPE_MAP.get(csl_type, "document")
+    # The importer's own choices first (they also take Crossref's non-CSL
+    # types), then Zotero's crosswalk, so a CSL type added later still maps.
+    zot_type = CSL_TYPE_MAP.get(csl_type) or schema.csl_item_type(csl_type) or "document"
     template = dict(template_fn(zot_type))
+    consumed = {"type"}  # CSL variables written somewhere; the rest go to Extra
 
-    # Title
-    _set_if_in_template(template, "title", (csl.get("title") or "").strip())
-    _set_if_in_template(template, "shortTitle", (csl.get("title-short") or "").strip())
-
-    # Creators
+    # Creators: each CSL name variable to the creator type this item type
+    # uses for it; author falls back to the type's primary creator type
+    # (a computer program's programmer).
     creators = []
-    creators += _csl_names_to_creators(csl.get("author"), "author")
-    creators += _csl_names_to_creators(csl.get("editor"), "editor")
-    creators += _csl_names_to_creators(csl.get("translator"), "translator")
-    if creators and "creators" in template:
-        template["creators"] = creators
+    if "creators" in template:
+        primary = (schema.creator_types(zot_type) or ["author"])[0]
+        for var in dict.fromkeys(["author", "editor", "translator", *schema.csl_name_variables()]):
+            creator_type = schema.creator_type_for(zot_type, var) or (primary if var == "author" else None)
+            converted = _csl_names_to_creators(csl.get(var), creator_type) if creator_type else []
+            if converted:
+                creators += converted
+                consumed.add(var)
+        if creators:
+            template["creators"] = creators
 
-    # Date
-    date = _format_csl_date(csl.get("issued"))
-    _set_if_in_template(template, "date", date)
-
-    # Container title
+    # Container title: the importer's own per-type choice first; the
+    # crosswalk below fills it for any type the picker does not know.
     container_field = _pick_container_field(zot_type, template)
-    container_value = (csl.get("container-title") or "").strip()
+    container_value = _csl_text(csl.get("container-title"))
     if container_field and container_value:
         template[container_field] = container_value
+        consumed.add("container-title")
 
-    # Series
-    _set_if_in_template(template, "series", (csl.get("collection-title") or "").strip())
-    _set_if_in_template(template, "seriesNumber", str(csl.get("collection-number") or "").strip())
+    # PubMed ids are not in Zotero's CSL crosswalk.
+    for label in ("PMID", "PMCID"):
+        val = _csl_text(csl.get(label))
+        if val and not _set_if_in_template(template, label, val):
+            _append_extra(template, f"{label}: {val}")
+        consumed.add(label)
 
-    # Common fields
-    _set_if_in_template(template, "volume", str(csl.get("volume") or "").strip())
-    _set_if_in_template(template, "issue", str(csl.get("issue") or "").strip())
-    _set_if_in_template(template, "pages", str(csl.get("page") or "").strip())
-    _set_if_in_template(template, "publisher", (csl.get("publisher") or "").strip())
-    _set_if_in_template(template, "place", (csl.get("publisher-place") or "").strip())
-    _set_if_in_template(template, "edition", str(csl.get("edition") or "").strip())
-    _set_if_in_template(template, "ISBN", (csl.get("ISBN") or "").strip())
-    _set_if_in_template(template, "ISSN", (csl.get("ISSN") or "").strip())
-    _set_if_in_template(template, "DOI", (csl.get("DOI") or "").strip())
-    _set_if_in_template(template, "url", (csl.get("URL") or "").strip())
-    _set_if_in_template(template, "language", (csl.get("language") or "").strip())
-    _set_if_in_template(template, "abstractNote", (csl.get("abstract") or "").strip())
-    _set_if_in_template(template, "numPages", str(csl.get("number-of-pages") or "").strip())
+    # Text variables, in Zotero's own order of target base fields. A
+    # variable may arrive under its CSL 1.0.2 name, which Zotero's crosswalk
+    # still lists by its older CSL-JSON name.
+    for var, bases in schema.csl_text_fields().items():
+        source = next((k for k in (var, *_CSL_SPEC_NAMES.get(var, ())) if _csl_text(csl.get(k))), var)
+        value = _csl_text(csl.get(source))
+        if source in consumed or var == "note" or not value:
+            continue
+        for base in bases:
+            field = schema.resolve_field(zot_type, base)
+            if field in template and field != "extra" and not template[field]:
+                template[field] = value
+                consumed.add(source)
+                break
 
-    # Type-specific number fields
-    number = str(csl.get("number") or "").strip()
-    if number:
-        if zot_type == "report":
-            _set_if_in_template(template, "reportNumber", number)
-        elif zot_type == "patent":
-            _set_if_in_template(template, "patentNumber", number)
-        elif zot_type == "bill":
-            _set_if_in_template(template, "billNumber", number)
-        elif zot_type == "case":
-            _set_if_in_template(template, "docketNumber", number)
-        elif zot_type == "statute":
-            _set_if_in_template(template, "publicLawNumber", number)
-
-    # Thesis genre
-    if zot_type == "thesis" and "thesisType" in template:
-        genre = (csl.get("genre") or "").strip()
-        if genre:
-            template["thesisType"] = genre
+    # Date variables (issued -> date, accessed -> accessDate, ...).
+    for var, base in schema.csl_date_fields().items():
+        if _set_if_in_template(template, schema.resolve_field(zot_type, base), _format_csl_date(csl.get(var))):
+            consumed.add(var)
 
     # Keywords -> tags
     keywords = csl.get("keyword") or csl.get("keywords")
@@ -602,32 +842,40 @@ def csl_json_to_zotero(
         source_tags = []
     if source_tags and "tags" in template:
         template["tags"] = [{"tag": t} for t in source_tags]
+        consumed.update({"keyword", "keywords"})
 
-    # Citation key from `id`
-    citekey = str(csl.get("id") or "").strip()
-    if citekey:
+    # Citation key from `id`, when it is one. Most producers put their own
+    # record identifier there (a DOI URL, a zotero.org item URI, "ITEM-1", a
+    # bare number), and a "Citation Key:" line in Extra is read as a key.
+    citekey = _csl_text(csl.get("id"))
+    if _CITEKEY_LIKE.match(citekey) and not _RECORD_ID.match(citekey):
         _append_extra(template, f"Citation Key: {citekey}")
+    consumed.add("id")
 
     # Note
-    note = (csl.get("note") or "").strip()
+    note = _csl_text(csl.get("note"))
     if note:
         _append_extra(template, note)
+    consumed.add("note")
 
-    # Preserve unmapped fields
-    handled = {
-        "type", "id", "title", "title-short",
-        "author", "editor", "translator",
-        "issued", "container-title", "collection-title", "collection-number",
-        "volume", "issue", "page", "publisher", "publisher-place",
-        "edition", "ISBN", "ISSN", "DOI", "URL", "language",
-        "abstract", "number-of-pages", "number",
-        "genre", "keyword", "keywords", "note",
-    }
+    # Preserve everything not written above, including a known variable this
+    # item type has no field for (a standard's ``volume``), so nothing is lost.
+    # A key that is not a CSL variable is kept only as a plain value: a
+    # provider's record carries its own bookkeeping beside the citation
+    # (Crossref's ``reference`` is the whole cited-works list, with
+    # ``indexed``, ``license``, ``content-domain`` ...), and all of it used to
+    # be dumped into Extra as JSON, kilobytes per item.
+    known = _csl_variables()
+    text_variables = schema.csl_text_fields()
     for k, v in csl.items():
-        if k in handled:
+        if k in consumed:
             continue
         if v is None or v == "" or v == [] or v == {}:
             continue
+        if k not in known and (isinstance(v, (dict, list)) or k in _PROVIDER_KEYS):
+            continue
+        if k in text_variables and not _csl_text(v):
+            continue  # a text variable holding objects (Crossref's ``license``)
         if isinstance(v, (dict, list)):
             try:
                 v = json.dumps(v, ensure_ascii=False)
@@ -636,6 +884,152 @@ def csl_json_to_zotero(
         _append_extra(template, f"{k}: {v}")
 
     return template
+
+
+# ---------------------------------------------------------------------------
+# PubMed XML -> CSL JSON
+# ---------------------------------------------------------------------------
+
+_MONTHS = {m: i for i, m in enumerate(
+    "jan feb mar apr may jun jul aug sep oct nov dec".split(), 1)}
+_SMALL_WORDS = {"a", "an", "and", "as", "at", "but", "by", "for", "from", "in",
+                "into", "nor", "of", "on", "or", "the", "to", "with", "und",
+                "de", "des", "du", "la", "le", "et", "y"}
+# Correction notices a reader must see on the item itself.
+_NOTICE_TYPES = ("RetractionIn", "RetractionOf", "ErratumIn", "ErratumFor",
+                 "ExpressionOfConcernIn", "UpdateIn", "RepublishedIn")
+
+
+def _xml_text(el) -> str:
+    return " ".join("".join(el.itertext()).split()) if el is not None else ""
+
+
+def _title_case(s: str) -> str:
+    """Journal titles as Zotero's PubMed translator writes them
+    ("Statistics in medicine" -> "Statistics in Medicine")."""
+    words = s.split(" ")
+    return " ".join(
+        w if (i and w.lower() in _SMALL_WORDS) or w[:1].isupper() or not w
+        else w[:1].upper() + w[1:]
+        for i, w in enumerate(words))
+
+
+def _expand_pages(p: str) -> str:
+    """MEDLINE abbreviates the last page: 2409-19 -> 2409-2419."""
+    m = re.fullmatch(r"(\d+)-(\d+)", p)
+    if m and len(m.group(2)) < len(m.group(1)):
+        a, b = m.groups()
+        return f"{a}-{a[:len(a) - len(b)]}{b}"
+    return p
+
+
+def _pubmed_date(el) -> list[int] | None:
+    if el is None:
+        return None
+    year = el.findtext("Year")
+    if not year:  # MedlineDate: "2009 May-Jun", "1998 Dec-1999 Jan"
+        m = re.match(r"(\d{4})(?:\s+([A-Za-z]{3}))?", el.findtext("MedlineDate") or "")
+        if not m:
+            return None
+        parts = [int(m.group(1))]
+        if m.group(2) and m.group(2).lower() in _MONTHS:
+            parts.append(_MONTHS[m.group(2).lower()])
+        return parts
+    parts = [int(year)]
+    month = (el.findtext("Month") or "").strip()
+    if month:
+        parts.append(int(month) if month.isdigit() else _MONTHS.get(month[:3].lower(), 0))
+        if not parts[-1]:
+            parts.pop()
+        elif el.findtext("Day"):
+            parts.append(int(el.findtext("Day")))
+    return parts
+
+
+def pubmed_xml_to_csl(article) -> dict:
+    """One <PubmedArticle> as CSL JSON, the shape Zotero's PubMed translator
+    gives: native PMID/PMCID, abstract with its section labels, MeSH headings
+    and author keywords as tags, language, journal abbreviation, expanded
+    pages. What Zotero has no field for (publication types, the e-pub date,
+    correction and retraction notices) goes to Extra as `Label: value`.
+    """
+    mc = article.find("MedlineCitation")
+    art = mc.find("Article")
+    journal = art.find("Journal")
+    ji = journal.find("JournalIssue")
+    ids = {a.get("IdType"): (a.text or "").strip()
+           for a in article.findall("PubmedData/ArticleIdList/ArticleId")}
+
+    title = _xml_text(art.find("ArticleTitle")) or _xml_text(art.find("VernacularTitle"))
+    title = title.rstrip(".")
+    if title.startswith("[") and title.endswith("]"):  # translated title
+        title = title[1:-1].rstrip(".")
+    csl = {"type": "article-journal", "title": title, "source": "PubMed",
+           "PMID": (mc.findtext("PMID") or "").strip()}
+    if ids.get("pmc"):
+        csl["PMCID"] = ids["pmc"]
+    if ":" in title:
+        csl["title-short"] = title.split(":", 1)[0].strip()
+
+    authors = []
+    for a in art.findall("AuthorList/Author"):
+        if a.findtext("CollectiveName"):
+            authors.append({"literal": _xml_text(a.find("CollectiveName"))})
+        elif a.findtext("LastName"):
+            authors.append({"family": a.findtext("LastName").strip(),
+                            "given": (a.findtext("ForeName") or a.findtext("Initials") or "").strip()})
+    if authors:
+        csl["author"] = authors
+
+    def put(key, value):
+        if value:
+            csl[key] = value
+
+    put("container-title", _title_case(_xml_text(journal.find("Title"))))
+    put("container-title-short", (journal.findtext("ISOAbbreviation") or "").replace(".", "").strip())
+    put("ISSN", (journal.findtext("ISSN") or "").strip())
+    put("volume", (ji.findtext("Volume") or "").strip())
+    put("issue", (ji.findtext("Issue") or "").strip())
+    put("page", _expand_pages((art.findtext("Pagination/MedlinePgn") or "").strip()))
+    put("language", (art.findtext("Language") or "").strip())
+    issued = _pubmed_date(ji.find("PubDate"))
+    if issued:
+        csl["issued"] = {"date-parts": [issued]}
+    doi = ids.get("doi") or next((e.text for e in art.findall("ELocationID")
+                                  if e.get("EIdType") == "doi"), "")
+    put("DOI", (doi or "").strip())
+
+    sections = []
+    for t in art.findall("Abstract/AbstractText"):
+        label, text = t.get("Label"), _xml_text(t)
+        if label and label.upper() != "UNLABELLED":
+            label = label.capitalize() if label.isupper() else label
+            sections.append(f"{label}: {text}")
+        elif text:
+            sections.append(text)
+    put("abstract", "\n".join(sections))
+
+    tags = [_xml_text(d) for d in mc.findall("MeshHeadingList/MeshHeading/DescriptorName")]
+    tags += [_xml_text(k) for k in mc.findall("KeywordList/Keyword")]
+    tags = list(dict.fromkeys(t for t in tags if t))
+    if tags:
+        csl["keyword"] = tags
+
+    # Extra: what PubMed records and Zotero has no field for.
+    put("Publication Type", "; ".join(_xml_text(p) for p in art.findall(
+        "PublicationTypeList/PublicationType")))
+    epub = _pubmed_date(art.find("ArticleDate"))
+    if epub:
+        csl["Epub Date"] = "-".join(f"{x:02d}" for x in epub)
+    for c in mc.findall("CommentsCorrectionsList/CommentsCorrections"):
+        if c.get("RefType") in _NOTICE_TYPES:
+            ref = _xml_text(c.find("RefSource"))
+            pmid = (c.findtext("PMID") or "").strip()
+            key = re.sub(r"(?<!^)(?=[A-Z])", " ", c.get("RefType"))
+            prev = csl.get(key)
+            val = ref + (f" (PMID {pmid})" if pmid else "")
+            csl[key] = f"{prev}; {val}" if prev else val
+    return csl
 
 
 # ---------------------------------------------------------------------------

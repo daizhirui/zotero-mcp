@@ -19,7 +19,8 @@ import logging
 
 from zotero_mcp._context import Context
 from zotero_mcp import client as _client
-from zotero_mcp.client import with_zotero_api_lock
+from zotero_mcp import library as _library
+from zotero_mcp.client import zotero_api_lock
 from zotero_mcp import scite_client as _scite
 from zotero_mcp import utils as _utils
 from zotero_mcp._app import mcp
@@ -33,7 +34,6 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 
-@with_zotero_api_lock
 def _extract_doi(item: dict) -> str | None:
     """Extract and normalize DOI from a Zotero item."""
     doi = item.get("data", {}).get("DOI", "")
@@ -47,7 +47,6 @@ def _extract_doi(item: dict) -> str | None:
     return None
 
 
-@with_zotero_api_lock
 def _format_tally_line(tally: dict) -> str:
     """Format a tally dict as a compact inline string."""
     s = tally.get("supporting", 0)
@@ -57,19 +56,32 @@ def _format_tally_line(tally: dict) -> str:
     return f"Supporting: {s} | Contrasting: {c} | Mentioning: {m} (total citing: {total})"
 
 
-@with_zotero_api_lock
 def _format_editorial_notices(notices: list[dict]) -> list[str]:
     """Format editorial notices as warning lines."""
     lines = []
     for notice in notices:
-        ntype = notice.get("type", notice.get("editorialNoticeType", "notice"))
+        # Scite's /papers endpoint returns notices shaped
+        # {status, date, noticeDoi, doi}; older {type, sourceDoi} shapes are
+        # kept as fallbacks.
+        ntype = (
+            notice.get("status")
+            or notice.get("type")
+            or notice.get("editorialNoticeType")
+            or "notice"
+        )
         ntype = ntype.replace("_", " ").title()
-        source_doi = notice.get("sourceDoi", notice.get("source", ""))
-        lines.append(f"**{ntype}**: https://doi.org/{source_doi}")
+        ndate = notice.get("date", "")
+        source_doi = (
+            notice.get("noticeDoi")
+            or notice.get("sourceDoi")
+            or notice.get("source")
+            or ""
+        )
+        link = f"https://doi.org/{source_doi}" if source_doi else "(no notice DOI)"
+        lines.append(f"**{ntype}**{f' ({ndate})' if ndate else ''}: {link}")
     return lines
 
 
-@with_zotero_api_lock
 def enrich_items(items: list[dict]) -> dict[str, dict[str, str]]:
     """Batch-enrich a list of Zotero items with Scite data.
 
@@ -143,7 +155,6 @@ def enrich_items(items: list[dict]) -> dict[str, dict[str, str]]:
         "scite_enrich_item(item_key='RTKZQI8E')."
     ),
 )
-@with_zotero_api_lock
 def enrich_item(
     doi: str | None = None,
     item_key: str | None = None,
@@ -158,8 +169,8 @@ def enrich_item(
         # Resolve DOI from Zotero item if needed
         if not doi and item_key:
             ctx.info(f"Looking up DOI for Zotero item {item_key}")
-            zot = _client.get_zotero_client()
-            item = zot.item(item_key)
+            with zotero_api_lock():
+                item = _library.get_library_backend().get_item(item_key)
             if not item:
                 return f"Error: Zotero item '{item_key}' not found"
             doi = _extract_doi(item)
@@ -196,10 +207,24 @@ def enrich_item(
         if notices:
             output.append("## Editorial Notices")
             for notice in notices:
-                ntype = notice.get("type", notice.get("editorialNoticeType", "notice"))
+                # Scite's /papers notices are {status, date, noticeDoi, doi};
+                # older {type, sourceDoi} shapes kept as fallbacks.
+                ntype = (
+                    notice.get("status")
+                    or notice.get("type")
+                    or notice.get("editorialNoticeType")
+                    or "notice"
+                )
                 ntype = ntype.replace("_", " ").title()
-                source = notice.get("sourceDoi", notice.get("source", ""))
-                output.append(f"- **{ntype}**: https://doi.org/{source}")
+                ndate = notice.get("date", "")
+                source = (
+                    notice.get("noticeDoi")
+                    or notice.get("sourceDoi")
+                    or notice.get("source")
+                    or ""
+                )
+                link = f"https://doi.org/{source}" if source else "(no notice DOI)"
+                output.append(f"- **{ntype}**{f' ({ndate})' if ndate else ''}: {link}")
             output.append("")
 
         output.append(
@@ -241,7 +266,6 @@ def enrich_item(
         "Example: scite_enrich_search(query='Cladder-Micus', limit=5)."
     ),
 )
-@with_zotero_api_lock
 def enrich_search(
     query: str,
     limit: int | str = 10,
@@ -253,17 +277,21 @@ def enrich_search(
         if not query.strip():
             return "Error: search query cannot be empty"
 
-        zot = _client.get_zotero_client()
         limit_int = _helpers._normalize_limit(limit, default=10)
 
         ctx.info(f"Searching Zotero for '{query}' and enriching with Scite data")
-        zot.add_parameters(
-            q=query,
-            qmode="titleCreatorYear",
-            itemType="-attachment",
-            limit=limit_int,
-        )
-        results = zot.items()
+        # The Zotero API lock covers the Zotero read only, not the Scite call.
+        with zotero_api_lock():
+            backend = _library.get_library_backend()
+            results = backend.search_items(
+                query, qmode="titleCreatorYear", item_type="-attachment", limit=limit_int
+            )
+            # SQLite's search rows leave out Extra, where a preprint or book
+            # often keeps its DOI. Fetch those few in full; API rows have it.
+            bare = [r["key"] for r in results if "extra" not in r.get("data", {}) and not _extract_doi(r)]
+            if bare:
+                full = backend.get_items(bare)
+                results = [full.get(r["key"], r) for r in results]
 
         if not results:
             return f"No items found matching query: '{query}'"
@@ -322,7 +350,6 @@ def enrich_search(
         "scite_check_retractions(collection='Orals', limit=500)."
     ),
 )
-@with_zotero_api_lock
 def check_retractions(
     collection: str | None = None,
     tag: str | None = None,
@@ -332,30 +359,35 @@ def check_retractions(
 ) -> str:
     """Check Zotero items for editorial notices (retractions, corrections)."""
     try:
-        zot = _client.get_zotero_client()
         limit_int = _helpers._normalize_limit(limit, default=50, max_val=500)
 
-        # Fetch items
-        if collection:
-            ctx.info(f"Checking collection '{collection}' for retractions")
-            keys = _helpers._resolve_collection_names(zot, [collection], ctx)
-            if not keys:
-                return f"Collection '{collection}' not found"
-            items = zot.collection_items(
-                keys[0], limit=limit_int, itemType="-attachment"
-            )
-        elif tag:
-            ctx.info(f"Checking items tagged '{tag}' for retractions")
-            zot.add_parameters(tag=tag, itemType="-attachment", limit=limit_int)
-            items = zot.items()
-        else:
-            ctx.info("Checking recent items for retractions")
-            items = zot.items(
-                sort="dateModified",
-                direction="desc",
-                limit=limit_int,
-                itemType="-attachment",
-            )
+        # The Zotero API lock covers the Zotero reads only, not the Scite call.
+        with zotero_api_lock():
+            backend = _library.get_library_backend()
+            if collection:
+                ctx.info(f"Checking collection '{collection}' for retractions")
+                keys = _helpers._resolve_collection_names(
+                    None, [collection], ctx, collections=backend.list_collections()
+                )
+                if not keys:
+                    return f"Collection '{collection}' not found"
+                if backend.name == "sqlite":
+                    items = [
+                        item for item in backend.collection_items(keys[0]) or []
+                        if item.get("data", {}).get("itemType") not in ("attachment", "note", "annotation")
+                    ][:limit_int]
+                else:
+                    # One page, filtered by the server, as before.
+                    items = _client.get_zotero_client().collection_items(
+                        keys[0], limit=limit_int, itemType="-attachment"
+                    )
+            elif tag:
+                ctx.info(f"Checking items tagged '{tag}' for retractions")
+                items = backend.list_items("-attachment", limit=limit_int, tag=[tag])
+            else:
+                # Both backends list the most recently modified first.
+                ctx.info("Checking recent items for retractions")
+                items = backend.list_items("-attachment", limit=limit_int)
 
         if not items:
             return "No items found to check."
@@ -408,10 +440,24 @@ def check_retractions(
             output.append(f"## {i}. {title}")
             output.append(f"**DOI:** {item_doi}")
             for notice in notices:
-                ntype = notice.get("type", notice.get("editorialNoticeType", "notice"))
+                # Scite's /papers notices are {status, date, noticeDoi, doi};
+                # older {type, sourceDoi} shapes kept as fallbacks.
+                ntype = (
+                    notice.get("status")
+                    or notice.get("type")
+                    or notice.get("editorialNoticeType")
+                    or "notice"
+                )
                 ntype = ntype.replace("_", " ").title()
-                source = notice.get("sourceDoi", notice.get("source", ""))
-                output.append(f"- **{ntype}**: https://doi.org/{source}")
+                ndate = notice.get("date", "")
+                source = (
+                    notice.get("noticeDoi")
+                    or notice.get("sourceDoi")
+                    or notice.get("source")
+                    or ""
+                )
+                link = f"https://doi.org/{source}" if source else "(no notice DOI)"
+                output.append(f"- **{ntype}**{f' ({ndate})' if ndate else ''}: {link}")
             output.append("")
 
         output.append(
