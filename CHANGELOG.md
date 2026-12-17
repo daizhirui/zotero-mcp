@@ -11,6 +11,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **New tool `zotero_add_item_children`** — attach child attachments to an existing item by key: local files (`.pdf`/`.epub`/`.djvu`/`.doc`/`.docx`/`.odt`/`.rtf` uploaded as stored attachments, with WebDAV support) and/or http(s) URLs (saved as linked-URL attachments). The write counterpart of `zotero_get_item_children`, filling the gap where `zotero_add_from_file` always creates a new top-level item. Idempotent: files whose filename already exists among the item's children and URLs already linked are skipped instead of duplicated.
 - **New tool `zotero_add_item_children_by_url`** — download files from http(s) URLs and attach them as stored attachment children of an existing item (bytes uploaded to Zotero storage, WebDAV supported), complementing `zotero_add_item_children`'s linked-URL bookmark mode. Filenames derive from Content-Disposition, the URL path, or a per-URL `filenames` override, with the type inferred from Content-Type when needed; downloads go through the same SSRF guard as the open-access PDF path (public-IP hosts only, redirects re-validated per hop), and URLs whose filename already exists among the item's children are skipped, not re-downloaded. Downloads are rate-limited: a configurable `rate_limit_seconds` (default 1.0) paces consecutive fetches so batching many URLs doesn't trip host rate limits (skips don't consume the budget), and HTTP 429/503 responses are retried with `Retry-After`-aware exponential backoff.
 
+## [Unreleased]
+
+### Fixed
+
+- **Zotero Agent on Windows finds node, zotero-cli and the agent when PATH has an empty entry** (#949, #950). 0.18.0 looked programs up through Gecko's `Subprocess.pathSearch`, which throws on an empty or relative PATH entry; the error was swallowed, so every lookup after the bad entry came back "not found" and node, zotero-cli and the agent all showed as missing at once. Lookups now skip entries that are not absolute (a drive or UNC path), strip quotes and use backslashes; the environment of the programs it starts is unchanged. If you hit this on 0.18.0 or 0.18.1, remove the empty entry from PATH and restart Zotero, or update. Thanks @akutaa for the report and @nithish-27 for the fix.
+- **`zotero-cli` rejects a reversed page range** (#951). `--pages 1,9-6` quietly ran page 1 only and `6-3,7` ran page 7 only, because the reversed range gave no pages; a reversed range next to other pages is now a `bad_pages` error, as a lone `9-6` already was. Thanks @nithish-27.
+- **A large document no longer logs transformers' "Token indices sequence length is longer than the specified maximum" warning with Hugging Face embedding models** (#947, #948). Cutting a text to the model's limit encoded the whole text first, which set the warning off; the text was cut correctly all along, nothing was lost. Thanks @kiki-i.
+
+## [0.18.1] - withdrawn
+
+0.18.1 and the git tags `v0.18.1` and `v0.18.2` were published from a compromised account and are not legitimate. They contained code (in `src/zotero_mcp/cli.py` and `updater.py`) that downloaded and ran a program from this repository the first time `zotero-mcp` ran on a machine. They have been removed. If you installed 0.18.1, uninstall it, install 0.18.0 (or the next release) and see issue #955.
+
 ## [0.18.0] - 2026-12-09
 
 ### Upgrading: the semantic index
