@@ -1,6 +1,7 @@
 import os
 import re
 import sys
+import threading
 from contextlib import contextmanager
 
 from unidecode import unidecode
@@ -8,16 +9,50 @@ from unidecode import unidecode
 html_re = re.compile(r"<.*?>")
 
 
+class _ThreadLocalStdout:
+    """Stand-in for ``sys.stdout`` that is silent only for suppressing threads."""
+
+    def __init__(self, real, devnull):
+        self._real = real
+        self._devnull = devnull
+
+    def __getattr__(self, name):
+        silenced = getattr(_suppression, "depth", 0) > 0
+        return getattr(self._devnull if silenced else self._real, name)
+
+
+_suppression = threading.local()
+_suppression_lock = threading.Lock()
+_suppression_users = 0
+_stdout_proxy: _ThreadLocalStdout | None = None
+
+
 @contextmanager
 def suppress_stdout():
-    """Context manager to suppress stdout temporarily."""
-    with open(os.devnull, 'w') as devnull:
-        old_stdout = sys.stdout
-        sys.stdout = devnull
-        try:
-            yield
-        finally:
-            sys.stdout = old_stdout
+    """Suppress ``sys.stdout`` output from the calling thread only.
+
+    ``sys.stdout`` is process-global, and the startup index update runs in a
+    worker thread while the stdio transport is binding ``sys.stdout.buffer``.
+    Pointing it at devnull for every thread sends all MCP responses there.
+    """
+    global _suppression_users, _stdout_proxy
+    with _suppression_lock:
+        if _suppression_users == 0:
+            _stdout_proxy = _ThreadLocalStdout(sys.stdout, open(os.devnull, "w"))
+            sys.stdout = _stdout_proxy
+        _suppression_users += 1
+    _suppression.depth = getattr(_suppression, "depth", 0) + 1
+    try:
+        yield
+    finally:
+        _suppression.depth -= 1
+        with _suppression_lock:
+            _suppression_users -= 1
+            if _suppression_users == 0:
+                if sys.stdout is _stdout_proxy:
+                    sys.stdout = _stdout_proxy._real
+                _stdout_proxy._devnull.close()
+                _stdout_proxy = None
 
 def format_creators(creators: list[dict[str, str] | str]) -> str:
     """
